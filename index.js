@@ -41,7 +41,6 @@ if (!fsSync.existsSync(TX_FILE)) fsSync.writeFileSync(TX_FILE, '[]', 'utf8');
 if (!fsSync.existsSync(HISTORY_FILE)) fsSync.writeFileSync(HISTORY_FILE, '[]', 'utf8');
 
 let cachedData = null;
-let lastFetchTime = 0;
 const CACHE_DURATION = 20 * 1000;
 
 async function getStoredUsers() {
@@ -210,11 +209,9 @@ async function getDynamicMarketRates(amountAed = 1000, isSellFlow = false) {
     let vndTradeType, aedTradeType;
 
     if (isSellFlow) {
-      // Khách BÁN AED: AED gọi 'BUY' (tab Mua AED), VND gọi 'SELL' (tab Bán VND)
       vndTradeType = 'SELL';
       aedTradeType = 'BUY';
     } else {
-      // Khách MUA AED: VND gọi 'BUY' (tab Mua VND), AED gọi 'SELL' (tab Bán AED)
       vndTradeType = 'BUY';
       aedTradeType = 'SELL';
     }
@@ -249,11 +246,11 @@ async function getDynamicMarketRates(amountAed = 1000, isSellFlow = false) {
 }
 
 function calculateBuy(amount, data) {
-  let profitMargin = 230;
-  if (amount > 50000) profitMargin = 60;
-  else if (amount > 10000) profitMargin = 80;
-  else if (amount > 5000) profitMargin = 120;
-  else if (amount > 1000) profitMargin = 180;
+  let profitMargin = 60;
+  if (amount <= 1000) profitMargin = 230;
+  else if (amount <= 5000) profitMargin = 180;
+  else if (amount <= 10000) profitMargin = 120;
+  else if (amount <= 50000) profitMargin = 80;
 
   const baseRate = Math.ceil(((data.usdtVndPrice / data.usdtAedPrice) + profitMargin) / 10) * 10;
   const totalVnd = baseRate * amount;
@@ -264,19 +261,16 @@ function calculateBuy(amount, data) {
 }
 
 function calculateSell(amount, data) {
-  let sellMargin = 230;
-  if (amount > 50000) sellMargin = 60;
-  else if (amount > 10000) sellMargin = 80;
-  else if (amount > 5000) sellMargin = 120;
-  else if (amount > 1000) sellMargin = 180;
+  let sellMargin = 60;
+  if (amount <= 1000) sellMargin = 230;
+  else if (amount <= 5000) sellMargin = 180;
+  else if (amount <= 10000) sellMargin = 120;
+  else if (amount <= 50000) sellMargin = 80;
 
-  const usdtBase = amount / data.usdtAedPrice;
-  const usdtNet = Math.max(0, usdtBase - 1.5);
-  const vndRaw = usdtNet * data.usdtVndPrice;
+  let giaBao = Math.floor(((data.usdtVndPrice / data.usdtAedPrice) - sellMargin) / 10) * 10;
+  const tongChi = giaBao * amount;
   const totalLoi = sellMargin * amount;
-  const tongChi = Math.floor((vndRaw - totalLoi) / 10) * 10;
-  const giaBao = Math.floor((tongChi / amount) / 10) * 10;
-  const usdtAedNeeded = usdtNet.toFixed(2);
+  const usdtAedNeeded = (amount / data.usdtAedPrice).toFixed(2);
 
   return { giaBao, tongChi, usdtAedNeeded, totalLoi, sellMargin };
 }
@@ -295,7 +289,7 @@ async function buildPriceReport(tagLine = "") {
   const timeStr = new Date().toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
   const dateStr = new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
 
-  return `📊 **BÁO CÁO QUẢN TRỊ (BOT MẸ - V2.4)**\n(${timeStr} ${dateStr})\n\n` +
+  return `📊 **BÁO CÁO QUẢN TRỊ (BOT MẸ - V3.3)**\n(${timeStr} ${dateStr})\n\n` +
     `📌 *${tagLine || "Báo cáo Giờ Vàng"}*\n\n` +
     `🟢 Giá mua gốc sàn: 1 AED = ${data.giaMuaGoc.toLocaleString('vi-VN')} VNĐ\n` +
     `🔴 Giá bán gốc sàn: 1 AED = ${data.giaBanGoc.toLocaleString('vi-VN')} VNĐ\n\n` +
@@ -308,6 +302,61 @@ async function buildPriceReport(tagLine = "") {
     `🔹 **≥ 50.001 AED (Lãi 60đ):**\n  • Mua: ${r50000.mua.toLocaleString('vi-VN')} | Bán: ${r50000.ban.toLocaleString('vi-VN')}`;
 }
 
+async function handleAdminHistory(chatId) {
+  try {
+    const txs = await getStoredTransactions();
+    const now = Date.now();
+    const sevenDaysAgo = now - (7 * 24 * 60 * 60 * 1000);
+
+    // Lọc các đơn trong 7 ngày gần đây
+    const recentTxs = txs.filter(tx => {
+      const txTime = tx.createdAt ? new Date(tx.createdAt).getTime() : now;
+      return txTime >= sevenDaysAgo;
+    }).reverse(); // Mới nhất lên đầu
+
+    if (recentTxs.length === 0) {
+      return botMe.sendMessage(chatId, "📜 Không có lịch sử giao dịch nào trong 7 ngày qua.", { parse_mode: 'Markdown' });
+    }
+
+    let msg = `📜 **LỊCH SỬ GIAO DỊCH 7 NGÀY QUA (ADMIN)**\n\n`;
+    let successCount = 0;
+    let pendingCount = 0;
+    let cancelledCount = 0;
+
+    recentTxs.forEach((tx, idx) => {
+      if (tx.status === 'SUCCESS') successCount++;
+      else if (tx.status === 'PENDING') pendingCount++;
+      else if (tx.status === 'CANCELLED') cancelledCount++;
+
+      let statusStr = '⏳ Đang chờ';
+      if (tx.status === 'SUCCESS') statusStr = '✅ Hoàn thành';
+      else if (tx.status === 'CANCELLED') statusStr = '❌ Đã hủy';
+
+      const dateStr = tx.createdAt ? new Date(tx.createdAt).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }) : (tx.date || '');
+      
+      msg += `${idx + 1}. **Mã:** \`${tx.id}\`\n` +
+             `   • Loại: **${tx.type}** | Số lượng: **${(tx.amount || 0).toLocaleString('vi-VN')} AED**\n` +
+             `   • Trạng thái: ${statusStr}\n` +
+             `   • Thời gian: ${dateStr}\n\n`;
+    });
+
+    msg = `📊 **TỔNG KẾT 7 NGÀY:**\n` +
+          `• ✅ Hoàn thành: ${successCount} đơn\n` +
+          `• ⏳ Đang chờ: ${pendingCount} đơn\n` +
+          `• ❌ Đã hủy: ${cancelledCount} đơn\n\n` +
+          `-----------------------------------\n` + msg;
+
+    // Chia nhỏ tin nhắn nếu quá dài (Telegram giới hạn 4096 ký tự)
+    if (msg.length > 4000) {
+      msg = msg.substring(0, 3900) + "\n\n...(Danh sách quá dài đã được rút gọn)";
+    }
+
+    return botMe.sendMessage(chatId, msg, { parse_mode: 'Markdown' });
+  } catch (err) {
+    return botMe.sendMessage(chatId, "⚠️ Lỗi khi tải lịch sử giao dịch.");
+  }
+}
+
 async function handleBotMe(msg) {
   if (!msg?.text) return;
   const chatId = msg.chat.id;
@@ -318,7 +367,10 @@ async function handleBotMe(msg) {
 
   try {
     if (text === '/start') {
-      return botMe.sendMessage(chatId, `👑 **BOT MẸ QUẢN LÝ (V2.4)**\n\n• \`gia\`\n• \`thongke\`\n• \`tongket\``, { parse_mode: 'Markdown' });
+      return botMe.sendMessage(chatId, `👑 **BOT MẸ QUẢN LÝ (V3.3)**\n\n• \`gia\`\n• \`thongke\`\n• \`tongket\`\n• \`lichsu\``, { parse_mode: 'Markdown' });
+    }
+    if (text === 'lichsu' || text === '/lichsu') {
+      return handleAdminHistory(chatId);
     }
     if (text === 'thongke' || text === '/thongke') {
       const users = await getStoredUsers();
@@ -374,7 +426,7 @@ async function handleBotCon(msg) {
 
   try {
     if (text === '/start') {
-      const welcomeMsg = `🌟 **DỊCH VỤ QUY ĐỔI TIỀN TỆ AED <-> VNĐ (V2.4)** 🌟\n\n💡 Gõ lệnh:\n• \`mua 1000\` hoặc \`mua 10tr\`\n• \`bán 500\` hoặc \`bán 5tr\``;
+      const welcomeMsg = `🌟 **DỊCH VỤ QUY ĐỔI TIỀN TỆ AED <-> VNĐ (V3.3)** 🌟\n\n💡 Gõ lệnh:\n• \`mua 1000\` hoặc \`mua 40tr\`\n• \`bán 500\` hoặc \`bán 5tr\``;
       const defaultKeyboard = {
         reply_markup: {
           inline_keyboard: [
@@ -403,14 +455,29 @@ async function handleBotCon(msg) {
 
 async function processBuyQuote(chatId, inputObj) {
   const { amount: inputAmount, isVnd } = inputObj;
-  let aedAmount = inputAmount;
-  if (isVnd) aedAmount = Math.round(inputAmount / 7100);
+
+  const roughData = await getDynamicMarketRates(1000, false);
+  if (!roughData) return botCon.sendMessage(chatId, "⚠️ Lỗi kết nối tỷ giá sàn!");
+
+  let aedAmount, totalVnd;
+
+  if (isVnd) {
+    totalVnd = inputAmount;
+    const dummyRes = calculateBuy(1000, roughData);
+    aedAmount = Math.round((totalVnd / dummyRes.giaBao) * 100) / 100;
+  } else {
+    aedAmount = inputAmount;
+  }
+
   if (aedAmount <= 0) aedAmount = 1;
 
   const data = await getDynamicMarketRates(aedAmount, false);
-  if (!data) return botCon.sendMessage(chatId, "⚠️ Lỗi kết nối tỷ giá sàn!");
-
   const res = calculateBuy(aedAmount, data);
+
+  if (isVnd) {
+    res.totalVnd = totalVnd;
+  }
+
   const msgText = `🟢 **MUA ${aedAmount.toLocaleString('vi-VN')} AED**\n\nTỷ giá: **${res.giaBao.toLocaleString('vi-VN')} VNĐ/AED**\n👉 **Tổng thanh toán: ${res.totalVnd.toLocaleString('vi-VN')} VNĐ**\n\n⚠️ *Báo giá tự động hủy sau 30 phút!*`;
   
   const buyKeyboard = {
@@ -425,15 +492,30 @@ async function processBuyQuote(chatId, inputObj) {
 
 async function processSellQuote(chatId, inputObj) {
   const { amount: inputAmount, isVnd } = inputObj;
-  let aedAmount = inputAmount;
-  if (isVnd) aedAmount = Math.round(inputAmount / 7000);
+
+  const roughData = await getDynamicMarketRates(1000, true);
+  if (!roughData) return botCon.sendMessage(chatId, "⚠️ Lỗi kết nối tỷ giá sàn!");
+
+  let aedAmount, tongChi;
+
+  if (isVnd) {
+    tongChi = inputAmount;
+    const dummyRes = calculateSell(1000, roughData);
+    aedAmount = Math.round((tongChi / dummyRes.giaBao) * 100) / 100;
+  } else {
+    aedAmount = inputAmount;
+  }
+
   if (aedAmount <= 0) aedAmount = 1;
 
   const data = await getDynamicMarketRates(aedAmount, true);
-  if (!data) return botCon.sendMessage(chatId, "⚠️ Lỗi kết nối tỷ giá sàn!");
-
   const res = calculateSell(aedAmount, data);
-  const msgText = `🔴 **BÁN ${aedAmount.toLocaleString('vi-VN')} AED (V2.4)**\n\nTỷ giá: **${res.giaBao.toLocaleString('vi-VN')} VNĐ/AED**\n👉 **Tổng nhận về: ${res.tongChi.toLocaleString('vi-VN')} VNĐ**\n\n⚠️ *Báo giá tự động hủy sau 30 phút!*`;
+
+  if (isVnd) {
+    res.tongChi = tongChi;
+  }
+
+  const msgText = `🔴 **BÁN ${aedAmount.toLocaleString('vi-VN')} AED (V3.3)**\n\nTỷ giá: **${res.giaBao.toLocaleString('vi-VN')} VNĐ/AED**\n👉 **Tổng nhận về: ${res.tongChi.toLocaleString('vi-VN')} VNĐ**\n\n⚠️ *Báo giá tự động hủy sau 30 phút!*`;
 
   const sellKeyboard = {
     reply_markup: {
@@ -449,6 +531,7 @@ if (botCon) {
   botCon.on('callback_query', async (query) => {
     if (!query?.data) return;
     const chatId = query.message.chat.id;
+    const userId = query.from.id.toString();
     const userName = query.from.first_name || 'Khách';
     const data = query.data;
 
@@ -482,13 +565,13 @@ if (botCon) {
 
       await recordTransaction({ 
         id: txId, date: todayStr, type: actionType, amount, profit, status: 'PENDING', 
-        userId: query.from.id.toString(), merchantVnd: merchantVndName, merchantAed: merchantAedName
+        userId: userId, merchantVnd: merchantVndName, merchantAed: merchantAedName
       });
 
       try {
         const moneyLabel = actionType === 'BAN' ? '• Cần chuyển trả khách' : '• Cần thu từ khách';
-        const adminAlert = `🔔 **ĐƠN MỚI [${txId}] (V2.4)**\n` +
-          `👤 Khách: ${userName}\n` +
+        const adminAlert = `🔔 **ĐƠN MỚI [${txId}] (V3.3)**\n` +
+          `👤 Khách: ${userName} (ID: ${userId})\n` +
           `📌 ${actionType} ${amount.toLocaleString('vi-VN')} AED\n` +
           `${moneyLabel}: **${totalMoney.toLocaleString('vi-VN')} VNĐ**\n` +
           `• Lãi: +${Math.round(profit).toLocaleString('vi-VN')} VNĐ\n` +
@@ -541,4 +624,4 @@ if (botCon) botCon.on('polling_error', (error) => {});
 botMe.on('message', handleBotMe);
 if (botCon) botCon.on('message', handleBotCon);
 
-console.log("🚀 Hệ thống P2P Telegram Bot phiên bản 2.4 (Chuẩn xác 100% quét thương nhân 2 chiều) đã khởi động thành công!");
+console.log("🚀 Hệ thống P2P Telegram Bot phiên bản 3.3 (Quản trị lịch sử 7 ngày trên Bot Mẹ) đã khởi động thành công!");
