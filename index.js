@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 // ==========================================
-// 1. CẤU HÌNH HỆ THỐNG (V3.9 - CHUẨN SỐ TIỀN KHÁCH NHẬP)
+// 1. CẤU HÌNH HỆ THỐNG (CHÍNH THỨC - 2 LUỒNG)
 // ==========================================
 const CONFIG = {
   BOT_ME_TOKEN: (process.env.TELEGRAM_BOT_TOKEN_ME || process.env.BOT_ME_TOKEN || '').trim(),
@@ -15,17 +15,13 @@ const CONFIG = {
   QUOTE_TTL_MS: 30 * 60 * 1000, // 30 phút
   RATE_ROUND_STEP_VND: 10, // Làm tròn tỷ giá VNĐ bước 10 VNĐ
 
-  // Tỷ giá quầy exchange USD tại Dubai (bản thử)
-  USD_SHOP_AED_PER_USD: Number(process.env.USD_SHOP_AED_PER_USD || 3.66),
-
   // Phí giao dịch cố định (lớp 1): 1%
   TX_FEE_PCT: {
     AED_VND: 1.00,
-    BUY_USDT: 1.00,
-    SELL_USD_TEST: 1.00
+    BUY_USDT: 1.00
   },
 
-  // 5 cột mốc quy mô AED (giống V3.7): 3 mốc cuối giảm thêm 0,50% lời mỗi mốc
+  // 5 cột mốc quy mô AED: phí lời giảm dần theo quy mô
   PROFIT_TIERS: [
     { label: '≤ 1.000 AED', maxAed: 1000, profitPct: 3.00 },
     { label: '1.001 - 5.000 AED', maxAed: 5000, profitPct: 2.50 },
@@ -229,7 +225,7 @@ function calcTwoLayerVndRate({ baseVndRate, txFeePct, profitPct, side }) {
 }
 
 // ==========================================
-// 4. TÍNH BÁO GIÁ (LẤY ĐÚNG SỐ TIỀN KHÁCH NHẬP LÀM CHUẨN)
+// 4. TÍNH BÁO GIÁ (CHÍNH THỨC 2 LUỒNG, CHUẨN SỐ TIỀN KHÁCH NHẬP)
 // ==========================================
 async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = 'VND' }) {
   const rates = await getMarketBaseRates();
@@ -239,7 +235,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
     const baseVndPerAed = rates.usdtToVndBuy / rates.usdtToAedSell;
     const txFeePct = CONFIG.TX_FEE_PCT.AED_VND;
 
-    // Nếu khách nhập VNĐ (vd: "Mua 5tr"): lấy đúng số VNĐ khách nhập làm chuẩn
     if (inputMode === 'FIAT_VND') {
       const totalVnd = Math.round(Number(amount));
       const estAed = totalVnd / Math.max(baseVndPerAed, 1);
@@ -257,7 +252,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
 
       return {
         flow: 'BUY_AED',
-        mode: 'LIVE',
         txTypeLabel: 'MUA',
         unitLabel: 'AED',
         amount: aedQty,
@@ -276,7 +270,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
       };
     }
 
-    // Nếu khách nhập số AED (vd: "mua 1000")
     const aedQty = Number(Number(amount).toFixed(2));
     const profitPct = getProfitPctByEquivalentAed(aedQty);
     const calc = calcTwoLayerVndRate({
@@ -292,7 +285,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
 
     return {
       flow: 'BUY_AED',
-      mode: 'LIVE',
       txTypeLabel: 'MUA',
       unitLabel: 'AED',
       amount: aedQty,
@@ -316,7 +308,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
     const baseVndPerAed = rates.usdtToVndSell / rates.usdtToAedBuy;
     const txFeePct = CONFIG.TX_FEE_PCT.AED_VND;
 
-    // Nếu khách nhập số VNĐ muốn nhận về (vd: "bán 5tr")
     if (inputMode === 'FIAT_VND') {
       const totalVnd = Math.round(Number(amount));
       const estAed = totalVnd / Math.max(baseVndPerAed, 1);
@@ -334,7 +325,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
 
       return {
         flow: 'SELL_AED',
-        mode: 'LIVE',
         txTypeLabel: 'BAN',
         unitLabel: 'AED',
         amount: aedQty,
@@ -368,7 +358,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
 
     return {
       flow: 'SELL_AED',
-      mode: 'LIVE',
       txTypeLabel: 'BAN',
       unitLabel: 'AED',
       amount: aedQty,
@@ -391,7 +380,7 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
   if (flow === 'BUY_USDT') {
     const txFeePct = CONFIG.TX_FEE_PCT.BUY_USDT;
 
-    // Khách nhập số AED muốn trả (vd: "Mua usdt 1460 aed"): lấy đúng 1460 AED làm chuẩn
+    // Khách nhập số AED muốn trả (vd: "u 1460d"): lấy đúng số AED làm chuẩn
     if (inputMode === 'FIAT_AED') {
       const totalAed = Number(Number(amount).toFixed(2));
       const profitPct = getProfitPctByEquivalentAed(totalAed);
@@ -411,7 +400,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
 
       return {
         flow: 'BUY_USDT',
-        mode: 'LIVE',
         txTypeLabel: 'MUA_USDT',
         unitLabel: 'USDT',
         amount: usdtQty,
@@ -430,7 +418,7 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
       };
     }
 
-    // Khách nhập số VNĐ muốn trả (vd: "mua usdt 50tr"): lấy đúng số VNĐ khách nhập làm chuẩn
+    // Khách nhập số VNĐ muốn trả (vd: "u 50tr"): lấy đúng số VNĐ làm chuẩn
     if (inputMode === 'FIAT_VND') {
       const totalVnd = Math.round(Number(amount));
       const estAed = (totalVnd / Math.max(rates.usdtToVndBuy, 1)) * rates.usdtToAedBuy;
@@ -448,7 +436,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
 
       return {
         flow: 'BUY_USDT',
-        mode: 'LIVE',
         txTypeLabel: 'MUA_USDT',
         unitLabel: 'USDT',
         amount: usdtQty,
@@ -467,7 +454,7 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
       };
     }
 
-    // Khách nhập số lượng USDT chuẩn (vd: "mua usdt 1000")
+    // Khách nhập số lượng USDT chuẩn (vd: "u 500", "u 1k")
     const usdtQty = Number(Number(amount).toFixed(2));
     const equivAed = usdtQty * rates.usdtToAedBuy;
     const profitPct = getProfitPctByEquivalentAed(equivAed);
@@ -488,7 +475,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
 
       return {
         flow: 'BUY_USDT',
-        mode: 'LIVE',
         txTypeLabel: 'MUA_USDT',
         unitLabel: 'USDT',
         amount: usdtQty,
@@ -519,7 +505,6 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
 
     return {
       flow: 'BUY_USDT',
-      mode: 'LIVE',
       txTypeLabel: 'MUA_USDT',
       unitLabel: 'USDT',
       amount: usdtQty,
@@ -538,150 +523,102 @@ async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = '
     };
   }
 
-  // LUỒNG 3: Khách bán USD (bản thử)
-  if (flow === 'SELL_USD_TEST') {
-    const usdQty = Number(Number(amount).toFixed(2));
-    const equivAed = usdQty * CONFIG.USD_SHOP_AED_PER_USD;
-    const txFeePct = CONFIG.TX_FEE_PCT.SELL_USD_TEST;
-    const profitPct = getProfitPctByEquivalentAed(equivAed);
-    const totalPct = txFeePct + profitPct;
-
-    if (targetCurrency === 'AED') {
-      const rawAedRate = CONFIG.USD_SHOP_AED_PER_USD * (1 - totalPct / 100);
-      const quotedAedRate = Math.floor(rawAedRate * 100) / 100;
-      const totalAed = Number((usdQty * quotedAedRate).toFixed(2));
-      const profitAed = usdQty * CONFIG.USD_SHOP_AED_PER_USD * (profitPct / 100);
-      const feeAed = usdQty * CONFIG.USD_SHOP_AED_PER_USD * (txFeePct / 100);
-      const estProfitVnd = Math.round(
-        profitAed * (rates.usdtToVndSell / Math.max(rates.usdtToAedBuy, 0.01))
-      );
-      const estFeeVnd = Math.round(
-        feeAed * (rates.usdtToVndSell / Math.max(rates.usdtToAedBuy, 0.01))
-      );
-
-      return {
-        flow: 'SELL_USD_TEST',
-        mode: 'TEST',
-        txTypeLabel: 'BAN_USD_TEST',
-        unitLabel: 'USD',
-        amount: usdQty,
-        rateDisplay: `${quotedAedRate.toFixed(2)} AED/USD (quầy ~${CONFIG.USD_SHOP_AED_PER_USD})`,
-        totalDisplay: `${totalAed.toLocaleString('vi-VN')} AED`,
-        actionSummary: `[BẢN THỬ] Nhận ${usdQty.toLocaleString('vi-VN')} USD → Trả ${totalAed.toLocaleString('vi-VN')} AED`,
-        profitPct,
-        txFeePct,
-        estProfitVnd,
-        estFeeVnd,
-        customerText:
-          `🧪 [BẢN THỬ] BÁN ${usdQty.toLocaleString('vi-VN')} USD → AED\n\n` +
-          `Tỷ giá quy đổi: ${quotedAedRate.toFixed(2)} AED/USD\n` +
-          `👉 Tổng nhận về: ${totalAed.toLocaleString('vi-VN')} AED\n\n` +
-          `⚠️ Báo giá thử nghiệm — tự động hủy sau 30 phút!`
-      };
-    }
-
-    const baseVndPerUsd = CONFIG.USD_SHOP_AED_PER_USD * (rates.usdtToVndSell / rates.usdtToAedBuy);
-    const calc = calcTwoLayerVndRate({
-      baseVndRate: baseVndPerUsd,
-      txFeePct,
-      profitPct,
-      side: 'CUSTOMER_SELL'
-    });
-    const totalVnd = Math.round(usdQty * calc.quotedRate);
-    const estProfitVnd = Math.round(usdQty * calc.profitPerUnitVnd);
-    const estFeeVnd = Math.round(usdQty * calc.feePerUnitVnd);
-
-    return {
-      flow: 'SELL_USD_TEST',
-      mode: 'TEST',
-      txTypeLabel: 'BAN_USD_TEST',
-      unitLabel: 'USD',
-      amount: usdQty,
-      rateDisplay: `${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/USD`,
-      totalDisplay: `${totalVnd.toLocaleString('vi-VN')} VNĐ`,
-      actionSummary: `[BẢN THỬ] Nhận ${usdQty.toLocaleString('vi-VN')} USD → Trả ${totalVnd.toLocaleString('vi-VN')} VNĐ`,
-      profitPct,
-      txFeePct,
-      estProfitVnd,
-      estFeeVnd,
-      customerText:
-        `🧪 [BẢN THỬ] BÁN ${usdQty.toLocaleString('vi-VN')} USD → VNĐ\n\n` +
-        `Tỷ giá quy đổi: ${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/USD\n` +
-        `👉 Tổng nhận về: ${totalVnd.toLocaleString('vi-VN')} VNĐ\n\n` +
-        `⚠️ Báo giá thử nghiệm — tự động hủy sau 30 phút!`
-    };
-  }
-
   return null;
 }
 
 // ==========================================
 // 5. PHÂN TÍCH LỆNH KHÁCH NHẮN TRÊN BOT CON
 // ==========================================
-function parseAmountToken(rawStr) {
+function parseAmountToken(rawStr, options = {}) {
   if (!rawStr) return null;
-  const s = rawStr.toLowerCase().replace(/,/g, '.').trim();
-  const trMatch = s.match(/^(\d+(?:\.\d+)?)\s*(tr|trieu|triệu)$/);
-  if (trMatch) {
-    return { value: Number(trMatch[1]) * 1_000_000, hasTr: true };
+  const allowK = options.allowK !== false;
+  const s = rawStr.toLowerCase().replace(/\s+/g, '').replace(/,/g, '.').trim();
+
+  // Hậu tố 'd' (hoặc 'aed') = AED (vd: 1460d)
+  const dMatch = s.match(/^(\d+(?:\.\d+)?)(?:d|aed)$/);
+  if (dMatch) {
+    const val = Number(dMatch[1]);
+    return Number.isFinite(val) && val > 0 ? { value: val, currencyHint: 'AED', hasMultiplier: false } : null;
   }
+
+  // Hậu tố 'tr' / 'trieu' / 'triệu' = VNĐ
+  const trMatch = s.match(/^(\d+(?:\.\d+)?)(?:tr|trieu|triệu)$/);
+  if (trMatch) {
+    const val = Number(trMatch[1]) * 1_000_000;
+    return Number.isFinite(val) && val > 0 ? { value: val, currencyHint: 'VND', hasMultiplier: true } : null;
+  }
+
+  // Hậu tố 'k': CHỈ ÁP DỤNG CHO DÒNG TIỀN KHÔNG PHẢI VNĐ (vd: 1k -> 1.000 AED/USDT)
+  const kMatch = s.match(/^(\d+(?:\.\d+)?)k$/);
+  if (kMatch) {
+    if (!allowK) {
+      return { invalidKForVnd: true };
+    }
+    const val = Number(kMatch[1]) * 1_000;
+    return Number.isFinite(val) && val > 0 ? { value: val, currencyHint: 'NON_VND', hasMultiplier: true } : null;
+  }
+
+  // Hậu tố 'vnd' / 'vnđ'
+  const vndMatch = s.match(/^(\d+(?:\.\d+)?)(?:vnd|vnđ)$/);
+  if (vndMatch) {
+    const val = Number(vndMatch[1]);
+    return Number.isFinite(val) && val > 0 ? { value: val, currencyHint: 'VND', hasMultiplier: true } : null;
+  }
+
   const num = Number(s);
-  return Number.isFinite(num) && num > 0 ? { value: num, hasTr: false } : null;
+  return Number.isFinite(num) && num > 0 ? { value: num, currencyHint: null, hasMultiplier: false } : null;
+}
+
+function buildInvalidKForVndMessage() {
+  return '⚠️ Ký hiệu "k" chỉ áp dụng cho dòng tiền không phải VNĐ (AED/USDT). Với VNĐ hãy dùng "tr" (vd: 5tr) hoặc nhập số VNĐ.';
 }
 
 async function parseCustomerCommand(rawText) {
   const text = (rawText || '').toLowerCase().trim();
 
-  if (/^(mua)\s+(usd|đô|do)\b/.test(text)) {
-    return {
-      unsupportedMessage:
-        'ℹ️ Hiện bên mình chỉ nhận BÁN USD (khách đưa USD nhận AED hoặc VNĐ), không bán USD ra.\n' +
-        'Ví dụ: ban usd 1000 aed hoặc ban usd 1000 vnd.'
-    };
-  }
-
-  // Bán USD (bản thử): "ban usd 1000 aed" / "bán đô 500 vnd"
-  const sellUsdMatch = text.match(/^(?:ban|bán)\s+(?:usd|đô|do)\s+([0-9.,]+)(?:\s+(aed|vnd|vnđ))?$/);
-  if (sellUsdMatch) {
-    const parsed = parseAmountToken(sellUsdMatch[1]);
-    if (!parsed) return null;
-    const targetCurrency = (sellUsdMatch[2] || 'aed').startsWith('vn') ? 'VND' : 'AED';
-    return { flow: 'SELL_USD_TEST', amount: parsed.value, inputMode: 'UNIT', targetCurrency };
-  }
-
-  // Mua USDT: "mua usdt 1460 aed", "mua usdt 50tr", "mua usdt 500"
-  const buyUsdtMatch = text.match(/^mua\s+usdt\s+([0-9.,]+(?:\s*(?:tr|trieu|triệu))?)(?:\s+(aed|vnd|vnđ))?$/);
+  // Mua USDT: ưu tiên "u ...", vẫn hỗ trợ "usdt ..." / "mua usdt ..."
+  const buyUsdtMatch = text.match(/^(?:mua\s+)?(?:u|usdt)\s+(.+)$/);
   if (buyUsdtMatch) {
-    const parsed = parseAmountToken(buyUsdtMatch[1]);
-    if (!parsed) return null;
-    const unitHint = buyUsdtMatch[2] || '';
+    const rawRest = buyUsdtMatch[1].trim();
+    const parts = rawRest.split(/\s+/);
+    const firstToken = parts[0];
+    const extraUnit = (parts[1] || '').toLowerCase();
+    const isExplicitVnd = extraUnit.startsWith('vn');
 
-    if (unitHint.startsWith('aed')) {
+    const parsed =
+      parseAmountToken(rawRest, { allowK: !isExplicitVnd }) ||
+      parseAmountToken(firstToken, { allowK: !isExplicitVnd });
+    if (!parsed) return null;
+    if (parsed.invalidKForVnd) return { unsupportedMessage: buildInvalidKForVndMessage() };
+
+    if (parsed.currencyHint === 'AED' || extraUnit === 'd' || extraUnit === 'aed') {
       return { flow: 'BUY_USDT', amount: parsed.value, inputMode: 'FIAT_AED', targetCurrency: 'AED' };
     }
-    if (parsed.hasTr || parsed.value >= 1_000_000 || unitHint.startsWith('vn')) {
+    if (parsed.currencyHint === 'VND' || isExplicitVnd || parsed.value >= 1_000_000) {
       return { flow: 'BUY_USDT', amount: parsed.value, inputMode: 'FIAT_VND', targetCurrency: 'VND' };
     }
     return { flow: 'BUY_USDT', amount: parsed.value, inputMode: 'UNIT', targetCurrency: 'VND' };
   }
 
-  // Mua AED: "mua 1000" hoặc "mua 5tr"
-  const buyAedMatch = text.match(/^mua\s+([0-9.,]+(?:\s*(?:tr|trieu|triệu))?)$/);
+  // Mua AED: "a 1000", "a 1k", "a 5tr", "mua 1000", "mua 5tr"
+  const buyAedMatch = text.match(/^(?:mua|a)\s+(.+)$/);
   if (buyAedMatch) {
-    const parsed = parseAmountToken(buyAedMatch[1]);
+    const parsed = parseAmountToken(buyAedMatch[1], { allowK: true });
     if (!parsed) return null;
-    if (parsed.hasTr || parsed.value >= 1_000_000) {
+    if (parsed.invalidKForVnd) return { unsupportedMessage: buildInvalidKForVndMessage() };
+    if (parsed.currencyHint === 'VND' || parsed.value >= 1_000_000) {
       return { flow: 'BUY_AED', amount: parsed.value, inputMode: 'FIAT_VND', targetCurrency: 'VND' };
     }
     return { flow: 'BUY_AED', amount: parsed.value, inputMode: 'UNIT', targetCurrency: 'VND' };
   }
 
-  // Bán AED: "ban 500" hoặc "bán 5tr"
-  const sellAedMatch = text.match(/^(?:ban|bán)\s+([0-9.,]+(?:\s*(?:tr|trieu|triệu))?)$/);
+  // Bán AED: "b 500", "b 1k", "b 5tr", "ban 500", "bán 5tr"
+  const sellAedMatch = text.match(/^(?:ban|bán|b)\s+(.+)$/);
   if (sellAedMatch) {
-    const parsed = parseAmountToken(sellAedMatch[1]);
+    const parsed = parseAmountToken(sellAedMatch[1], { allowK: true });
     if (!parsed) return null;
-    if (parsed.hasTr || parsed.value >= 1_000_000) {
+    if (parsed.invalidKForVnd) return { unsupportedMessage: buildInvalidKForVndMessage() };
+    if (parsed.currencyHint === 'VND' || parsed.value >= 1_000_000) {
       return { flow: 'SELL_AED', amount: parsed.value, inputMode: 'FIAT_VND', targetCurrency: 'VND' };
     }
     return { flow: 'SELL_AED', amount: parsed.value, inputMode: 'UNIT', targetCurrency: 'VND' };
@@ -916,10 +853,9 @@ botCon.on('message', async (msg) => {
       return botCon.sendMessage(
         chatId,
         '💡 Gõ lệnh báo giá nhanh:\n' +
-        '• mua 1000 hoặc mua 5tr\n' +
-        '• bán 500 hoặc bán 5tr\n' +
-        '• mua usdt 500 hoặc mua usdt 1460 aed\n' +
-        '• ban usd 1000 aed (Bản thử)'
+        '• a 1000 / a 1k / a 5tr (Mua AED)\n' +
+        '• b 500 / b 1k / b 5tr (Bán AED)\n' +
+        '• u 500 / u 1k / u 1460d / u 50tr (Mua USDT)'
       );
     }
 
@@ -941,12 +877,11 @@ botCon.onText(/\/start/, async (msg) => {
   trackUser(msg);
   await botCon.sendMessage(
     msg.chat.id,
-    '🌟 DỊCH VỤ QUY ĐỔI TIỀN TỆ (V3.9) 🌟\n\n' +
+    '🌟 DỊCH VỤ QUY ĐỔI TIỀN TỆ (CHÍNH THỨC) 🌟\n\n' +
     '💡 Lệnh báo giá nhanh:\n' +
-    '• mua 1000 hoặc mua 5tr (Mua AED)\n' +
-    '• bán 500 hoặc bán 5tr (Bán AED)\n' +
-    '• mua usdt 1000, mua usdt 50tr, mua usdt 1460 aed\n' +
-    '• ban usd 1000 aed hoặc ban usd 1000 vnd (Bản thử)',
+    '• a 1000 / a 1k / a 5tr (Mua AED)\n' +
+    '• b 500 / b 1k / b 5tr (Bán AED)\n' +
+    '• u 500 / u 1k / u 1460d / u 50tr (Mua USDT)',
     {
       reply_markup: {
         inline_keyboard: [
@@ -956,9 +891,6 @@ botCon.onText(/\/start/, async (msg) => {
           ],
           [
             { text: '🪙 Mua 1.000 USDT', callback_data: 'QUICK_BUY_USDT_1000' },
-            { text: '🧪 Bán 1.000 USD (Thử)', callback_data: 'QUICK_SELL_USD_1000' }
-          ],
-          [
             { text: '💬 Tư Vấn WhatsApp', url: `https://wa.me/${CONFIG.WHATSAPP_NUMBER}` }
           ]
         ]
@@ -994,12 +926,6 @@ botCon.on('callback_query', async (query) => {
       return botCon.answerCallbackQuery(query.id);
     }
 
-    if (data === 'QUICK_SELL_USD_1000') {
-      const q = await buildQuote({ flow: 'SELL_USD_TEST', amount: 1000, inputMode: 'UNIT', targetCurrency: 'AED' });
-      await sendQuoteToCustomer(chatId, q, { id: fromObj.id, name: customerName, username: fromObj.username || '' });
-      return botCon.answerCallbackQuery(query.id);
-    }
-
     if (data.startsWith('CONFIRM_')) {
       const quoteId = data.replace('CONFIRM_', '');
       const quote = pendingQuotes.get(quoteId);
@@ -1019,7 +945,6 @@ botCon.on('callback_query', async (query) => {
       const txRecord = {
         id: txId,
         type: quote.txTypeLabel,
-        mode: quote.mode,
         unitLabel: quote.unitLabel,
         amount: quote.amount,
         rateDisplay: quote.rateDisplay,
@@ -1048,9 +973,8 @@ botCon.on('callback_query', async (query) => {
         }
       });
 
-      const testBadge = quote.mode === 'TEST' ? '🧪 [BẢN THỬ USD] ' : '';
       const adminAlert =
-        `${testBadge}🔔 ĐƠN MỚI [${txId}] (V3.9)\n` +
+        `🔔 ĐƠN MỚI [${txId}]\n` +
         `👤 Khách: ${quote.customer.name} (ID: ${quote.customer.id})\n` +
         `📌 ${quote.txTypeLabel} ${quote.amount.toLocaleString('vi-VN')} ${quote.unitLabel} (Giá: ${quote.rateDisplay} | Lời: ${quote.profitPct.toFixed(2)}% | Phí GD: ${quote.txFeePct.toFixed(2)}%)\n` +
         `• ${quote.actionSummary}\n` +
@@ -1087,7 +1011,7 @@ botMe.on('message', async (msg) => {
   if (text === '/start' || text === 'menu') {
     return botMe.sendMessage(
       msg.chat.id,
-      `👑 BOT MẸ QUẢN LÝ (V3.9)\n` +
+      `👑 BOT MẸ QUẢN LÝ\n` +
       `Admin ID: ${CONFIG.ADMIN_CHAT_ID}\n\n` +
       '• gia — Xem tỷ giá & bảng 5 mốc\n' +
       '• thongke — Tổng số khách tương tác\n' +
@@ -1128,7 +1052,7 @@ botMe.on('message', async (msg) => {
 
     return botMe.sendMessage(
       msg.chat.id,
-      `📊 BÁO CÁO QUẢN TRỊ (BOT MẸ - V3.9)\n` +
+      `📊 BÁO CÁO QUẢN TRỊ (BOT MẸ)\n` +
       `(${nowTime} ${nowDate}) [${r.source}]\n\n` +
       `🟢 Giá mua gốc tham chiếu: ~${Math.round(buyBase).toLocaleString('vi-VN')} VNĐ/AED\n` +
       `🔴 Giá bán gốc tham chiếu: ~${Math.round(sellBase).toLocaleString('vi-VN')} VNĐ/AED\n\n` +
@@ -1230,4 +1154,4 @@ botMe.on('callback_query', async (query) => {
   }
 });
 
-console.log('🚀 Bot V3.9 đang chạy (Bot Con + Bot Mẹ)...');
+console.log('🚀 Bot chính thức đang chạy (Bot Con + Bot Mẹ)...');
