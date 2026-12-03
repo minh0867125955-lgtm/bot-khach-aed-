@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 // ==========================================
-// 1. CẤU HÌNH HỆ THỐNG (LÃI CỐ ĐỊNH 5 MỐC + PHÍ 1% + AUTO BÁO CÁO)
+// 1. CẤU HÌNH HỆ THỐNG (LÃI CỐ ĐỊNH 5 MỐC + PHÍ 0.5% + AUTO BÁO CÁO)
 // ==========================================
 const CONFIG = {
   BOT_ME_TOKEN: (process.env.TELEGRAM_BOT_TOKEN_ME || process.env.BOT_ME_TOKEN || '').trim(),
@@ -17,10 +17,10 @@ const CONFIG = {
   QUOTE_TTL_MS: 30 * 60 * 1000, // 30 phút
   RATE_ROUND_STEP_VND: 10, // Làm tròn tỷ giá VNĐ bước 10 VNĐ
 
-  // Phí giao dịch cố định: 1%
+  // Phí giao dịch cố định: 0.5%
   TX_FEE_PCT: {
-    AED_VND: 1.00,
-    BUY_USDT: 1.00
+    AED_VND: 0.50,
+    BUY_USDT: 0.50
   },
 
   // 5 cột mốc quy mô AED: giá lãi cố định (VNĐ / 1 đơn vị) — chỉnh số tại đây nếu muốn đổi mức lãi
@@ -164,7 +164,7 @@ function trackUser(msg) {
 }
 
 // ==========================================
-// 3. LẤY TỶ GIÁ GỐC & ĐỊNH GIÁ (LÃI CỐ ĐỊNH + PHÍ 1%) + LÀM TRÒN
+// 3. LẤY TỶ GIÁ GỐC & ĐỊNH GIÁ (LÃI CỐ ĐỊNH + PHÍ 0.5%) + LÀM TRÒN
 // ==========================================
 async function queryBinanceP2PPrice({ asset, fiat, tradeType, rows = 5 }) {
   const url = 'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/search';
@@ -260,7 +260,7 @@ function calcFixedPlusFeeVndRate({ baseVndRate, txFeePct, profitVndPerUnit, side
 }
 
 // ==========================================
-// 4. TÍNH BÁO GIÁ (LÃI CỐ ĐỊNH + PHÍ 1%, CHUẨN SỐ TIỀN KHÁCH NHẬP)
+// 4. TÍNH BÁO GIÁ (LÃI CỐ ĐỊNH + PHÍ 0.5%, CHUẨN SỐ TIỀN KHÁCH NHẬP)
 // ==========================================
 async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = 'VND' }) {
   const rates = await getMarketBaseRates();
@@ -678,7 +678,7 @@ async function buildDailySummaryText(targetDateObj = new Date()) {
     `• ✅ Thành công: ${successTxs.length} đơn\n` +
     `• ⏳ Đang chờ: ${pendingTxs.length} | ❌ Đã hủy: ${cancelledTxs.length}\n` +
     `• 💰 Lời trong ngày: +${Math.round(dayProfit).toLocaleString('vi-VN')} VNĐ\n` +
-    `• 🧾 Phí GD (1%) thành công: ${Math.round(dayFee).toLocaleString('vi-VN')} VNĐ`
+    `• 🧾 Phí GD (${CONFIG.TX_FEE_PCT.AED_VND}%) thành công: ${Math.round(dayFee).toLocaleString('vi-VN')} VNĐ`
   );
 }
 
@@ -769,7 +769,7 @@ function buildMonthlySummaryText(m) {
     `• 🟢 Khách mua AED: ${m.totalBuyAed.toLocaleString('vi-VN')} AED\n` +
     `• 🔴 Khách bán AED: ${m.totalSellAed.toLocaleString('vi-VN')} AED\n` +
     `• 💰 Tổng lời tháng: +${Math.round(m.totalProfit).toLocaleString('vi-VN')} VNĐ\n` +
-    `• 🧾 Tổng phí GD (1%) tháng: ${Math.round(m.totalFee).toLocaleString('vi-VN')} VNĐ`
+    `• 🧾 Tổng phí GD (${CONFIG.TX_FEE_PCT.AED_VND}%) tháng: ${Math.round(m.totalFee).toLocaleString('vi-VN')} VNĐ`
   );
 }
 
@@ -1153,7 +1153,7 @@ botMe.on('message', async (msg) => {
         `👑 BOT MẸ QUẢN LÝ\n` +
         `Admin ID: ${CONFIG.ADMIN_CHAT_ID}\n` +
         `Múi giờ: ${CONFIG.TIMEZONE} | Khung giờ vàng: ${hhmm}\n\n` +
-        '• gia — Xem tỷ giá & bảng 5 mốc lãi cố định + phí 1%\n' +
+        `• gia — Xem tỷ giá & bảng 5 mốc lãi cố định + phí ${CONFIG.TX_FEE_PCT.AED_VND}%\n` +
         '• thongke — Tổng số khách tương tác\n' +
         '• tongket — Tổng kết trong ngày\n' +
         '• tongketthang — Tổng kết lời theo tháng (vd: tongketthang 12/2026)\n' +
@@ -1278,4 +1278,4 @@ botMe.on('callback_query', async (query) => {
 });
 
 startPrimeTimeAutoReports();
-console.log('🚀 Bot chính thức đang chạy (Lãi cố định 5 mốc + Phí 1% + Auto báo cáo ngày & tháng)...');
+console.log('🚀 Bot chính thức đang chạy (Lãi cố định 5 mốc + Phí 0.5% + Auto báo cáo ngày & tháng)...');
