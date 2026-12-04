@@ -1,715 +1,1547 @@
 const TelegramBot = require('node-telegram-bot-api');
 const axios = require('axios');
-const fs = require('fs').promises;
-const fsSync = require('fs');
+const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
-const cron = require('node-cron');
 
-class NativeMutex {
-  constructor() {
-    this._queue = Promise.resolve();
-  }
-  runExclusive(fn) {
-    const res = this._queue.then(() => fn());
-    this._queue = res.catch(() => {});
-    return res;
-  }
-}
+// ==========================================
+// 1. CẤU HÌNH HỆ THỐNG
+// ==========================================
+const CONFIG = {
+  BOT_ME_TOKEN: (process.env.TELEGRAM_BOT_TOKEN_ME || process.env.BOT_ME_TOKEN || '').trim(),
+  BOT_CON_TOKEN: (process.env.TELEGRAM_BOT_TOKEN_CON || process.env.BOT_CON_TOKEN || '').trim(),
+  ADMIN_CHAT_ID: Number(process.env.ADMIN_TELEGRAM_ID || process.env.ADMIN_CHAT_ID || 7466244815),
+  WHATSAPP_NUMBER: process.env.WHATSAPP_NUMBER || '971500000000',
+  TIMEZONE: process.env.TIMEZONE || 'Asia/Dubai',
+  PRIME_HOUR: Number.isFinite(Number(process.env.PRIME_HOUR)) ? Number(process.env.PRIME_HOUR) : 21,
+  PRIME_MINUTE: Number.isFinite(Number(process.env.PRIME_MINUTE)) ? Number(process.env.PRIME_MINUTE) : 0,
+  QUOTE_TTL_MS: 30 * 60 * 1000, // 30 phút
+  RATE_ROUND_STEP_VND: 10, // Làm tròn tỷ giá VNĐ bước 10 VNĐ
+  PRICE_CACHE_TTL_MS: 15 * 1000, // Cache tỷ giá P2P 15 giây
 
-const fileMutex = new NativeMutex();
+  // 3 cột mốc hạn mức quét giá gốc cho từng loại tiền
+  BASE_RATE_TIERS: {
+    VND: [1_000_000, 10_000_000, 100_000_000], // 1tr, 10tr, 100tr
+    AED: [1_000, 5_000, 10_000] // 1k, 5k, 10k
+  },
 
-const TOKEN_ME = (process.env.TELEGRAM_BOT_TOKEN_ME || process.env.TELEGRAM_TOKEN || '').trim();
-const TOKEN_CON = (process.env.TELEGRAM_BOT_TOKEN_CON || '').trim();
-const ADMIN_TELEGRAM_ID = (process.env.ADMIN_TELEGRAM_ID || process.env.ADMIN_ID || '7466244815').toString().trim();
-const WHATSAPP_PHONE = '84373350255';
+  // Điều kiện bắt buộc của thương nhân lấy Giá gốc (chưa cộng/trừ phí hay lãi)
+  MERCHANT_FILTER: {
+    requireVerifiedMerchant: true, // Bắt buộc thương nhân xác minh
+    minFinishRateStrict: 0.90, // Tỷ lệ hoàn thành >= 90%
+    minFinishRateRelaxed: 0.85, // Tỷ lệ hoàn thành tối thiểu >= 85%
+    requireBankPayment: true, // Bắt buộc có lựa chọn giao dịch ngân hàng
+    topCountForAvg: 3
+  },
 
-if (!TOKEN_ME) {
-  console.error("❌ LỖI KHỞI ĐỘNG: Chưa khai báo TELEGRAM_BOT_TOKEN_ME!");
+  // Phí giao dịch cố định: 0.5%
+  TX_FEE_PCT: {
+    AED_VND: 0.50,
+    BUY_USDT: 0.50
+  },
+
+  // 5 cột mốc quy mô AED: giá lãi cố định (VNĐ / 1 đơn vị)
+  PROFIT_TIERS: [
+    { label: '≤ 1.000 AED', maxAed: 1000, profitVnd: 230 },
+    { label: '1.001 - 5.000 AED', maxAed: 5000, profitVnd: 180 },
+    { label: '5.001 - 10.000 AED', maxAed: 10000, profitVnd: 120 },
+    { label: '10.001 - 50.000 AED', maxAed: 50000, profitVnd: 80 },
+    { label: '≥ 50.001 AED', maxAed: Infinity, profitVnd: 60 }
+  ],
+
+  // Tỷ giá dự phòng khi không lấy được giá sàn
+  FALLBACK_RATES: {
+    usdtToVndBuy: 25950,
+    usdtToVndSell: 25750,
+    usdtToAedBuy: 3.685,
+    usdtToAedSell: 3.665
+  },
+
+  DATA_FILE: path.join(__dirname, 'data_v3_9.json')
+};
+
+if (!CONFIG.BOT_ME_TOKEN || !CONFIG.BOT_CON_TOKEN) {
+  console.error('❌ Thiếu TELEGRAM_BOT_TOKEN_ME hoặc TELEGRAM_BOT_TOKEN_CON trong biến môi trường!');
   process.exit(1);
 }
 
-const botMe = new TelegramBot(TOKEN_ME, { polling: true });
-const botCon = TOKEN_CON ? new TelegramBot(TOKEN_CON, { polling: true }) : null;
+const botMe = new TelegramBot(CONFIG.BOT_ME_TOKEN, { polling: true });
+const botCon = new TelegramBot(CONFIG.BOT_CON_TOKEN, { polling: true });
 
-const USER_FILE = path.join(__dirname, 'bot_con_users.json');
-const TX_FILE = path.join(__dirname, 'transactions.json');
-const HISTORY_FILE = path.join(__dirname, 'rate_history.json');
+botMe.on('polling_error', (err) => {
+  console.error('❌ [Bot Mẹ] polling_error:', err && err.message ? err.message : err);
+});
 
-if (!fsSync.existsSync(USER_FILE)) fsSync.writeFileSync(USER_FILE, '[]', 'utf8');
-if (!fsSync.existsSync(TX_FILE)) fsSync.writeFileSync(TX_FILE, '[]', 'utf8');
-if (!fsSync.existsSync(HISTORY_FILE)) fsSync.writeFileSync(HISTORY_FILE, '[]', 'utf8');
+botCon.on('polling_error', (err) => {
+  console.error('❌ [Bot Con] polling_error:', err && err.message ? err.message : err);
+});
 
-let cachedData = null;
-const CACHE_DURATION = 20 * 1000;
+process.on('unhandledRejection', (reason) => {
+  console.error('❌ unhandledRejection:', reason && reason.message ? reason.message : reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('❌ uncaughtException:', err && err.message ? err.message : err);
+});
 
 const pendingQuotes = new Map();
+const bankPayTypeCache = new Map();
+const priceCache = new Map();
 
-function savePendingQuote(quoteData) {
-  const quoteId = 'Q' + crypto.randomBytes(3).toString('hex').toUpperCase();
-  pendingQuotes.set(quoteId, { ...quoteData, createdAt: Date.now() });
-  setTimeout(() => {
-    pendingQuotes.delete(quoteId);
-  }, 30 * 60 * 1000);
-  return quoteId;
-}
+const P2P_HEADERS = {
+  'Accept': 'application/json, text/plain, */*',
+  'Accept-Language': 'en-US,en;q=0.9,vi;q=0.8',
+  'Content-Type': 'application/json',
+  'Origin': 'https://p2p.binance.com',
+  'Referer': 'https://p2p.binance.com/',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+};
 
-async function sendAdminAlertSafe(text, extraOptions = {}) {
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const sent = await botMe.sendMessage(ADMIN_TELEGRAM_ID, text, extraOptions);
-      console.log(`✅ Đã gửi thông báo tới Bot Mẹ (ID: ${ADMIN_TELEGRAM_ID})`);
-      return sent;
-    } catch (err) {
-      console.error(`⚠️ Lỗi gửi tin cho Bot Mẹ (lần ${attempt}, Admin ID: ${ADMIN_TELEGRAM_ID}):`, err.message);
-      if (extraOptions.parse_mode) {
-        try {
-          const plainOpts = { ...extraOptions };
-          delete plainOpts.parse_mode;
-          const sent = await botMe.sendMessage(ADMIN_TELEGRAM_ID, text, plainOpts);
-          console.log(`✅ Đã gửi plain text tới Bot Mẹ sau khi fallback Markdown.`);
-          return sent;
-        } catch (plainErr) {
-          console.error("❌ Gửi plain text cho Bot Mẹ vẫn lỗi:", plainErr.message);
-        }
-      }
-      if (attempt < 2) await new Promise(r => setTimeout(r, 500));
-    }
-  }
-  return null;
-}
-
-async function getStoredUsers() {
+// ==========================================
+// 2. HÀM GỬI TELEGRAM AN TOÀN & LƯU TRỮ DỮ LIỆU
+// ==========================================
+async function safeSendMessage(botInstance, chatId, text, options = {}) {
   try {
-    const data = await fs.readFile(USER_FILE, 'utf8');
-    return JSON.parse(data);
-  } catch (err) { return []; }
+    if (!chatId || !text) return null;
+    return await botInstance.sendMessage(chatId, text, options);
+  } catch (err) {
+    console.error('❌ Lỗi gửi tin nhắn Telegram:', err && err.message ? err.message : err);
+    return null;
+  }
 }
 
-async function saveNewUser(chatId) {
-  return fileMutex.runExclusive(async () => {
-    try {
-      const users = await getStoredUsers();
-      if (!users.includes(chatId)) {
-        users.push(chatId);
-        await fs.writeFile(USER_FILE, JSON.stringify(users, null, 2), 'utf8');
-      }
-    } catch (err) {}
-  });
+async function safeEditMessageText(botInstance, text, options = {}) {
+  try {
+    return await botInstance.editMessageText(text, options);
+  } catch (err) {
+    console.error('❌ Lỗi sửa tin nhắn Telegram:', err && err.message ? err.message : err);
+    return null;
+  }
+}
+
+async function safeAnswerCallback(botInstance, callbackQueryId, options = {}) {
+  try {
+    if (!callbackQueryId) return null;
+    return await botInstance.answerCallbackQuery(callbackQueryId, options);
+  } catch (err) {
+    console.error('❌ Lỗi answerCallbackQuery:', err && err.message ? err.message : err);
+    return null;
+  }
+}
+
+function loadStore() {
+  try {
+    if (!fs.existsSync(CONFIG.DATA_FILE)) {
+      const initial = { transactions: [], users: [] };
+      fs.writeFileSync(CONFIG.DATA_FILE, JSON.stringify(initial, null, 2), 'utf8');
+      return initial;
+    }
+    const raw = JSON.parse(fs.readFileSync(CONFIG.DATA_FILE, 'utf8'));
+    return {
+      transactions: Array.isArray(raw.transactions) ? raw.transactions : [],
+      users: Array.isArray(raw.users) ? raw.users : []
+    };
+  } catch (e) {
+    console.error('❌ Lỗi đọc file dữ liệu:', e && e.message ? e.message : e);
+    return { transactions: [], users: [] };
+  }
+}
+
+function saveStore(data) {
+  try {
+    fs.writeFileSync(CONFIG.DATA_FILE, JSON.stringify(data, null, 2), 'utf8');
+  } catch (e) {
+    console.error('❌ Lỗi ghi file dữ liệu:', e && e.message ? e.message : e);
+  }
 }
 
 async function getStoredTransactions() {
-  try {
-    const data = await fs.readFile(TX_FILE, 'utf8');
-    return JSON.parse(data);
-  } catch (err) { return []; }
+  return loadStore().transactions;
 }
 
-async function recordTransaction(txData) {
-  return fileMutex.runExclusive(async () => {
-    try {
-      const txs = await getStoredTransactions();
-      const index = txs.findIndex(t => t.id === txData.id);
-      if (index >= 0) {
-        txs[index] = { ...txs[index], ...txData };
-      } else {
-        txs.push({ ...txData, createdAt: new Date().toISOString() });
-      }
-      await fs.writeFile(TX_FILE, JSON.stringify(txs, null, 2), 'utf8');
-    } catch (err) {
-      console.error("❌ Lỗi lưu giao dịch:", err.message);
-    }
-  });
+async function saveTransaction(tx) {
+  const store = loadStore();
+  store.transactions.push(tx);
+  saveStore(store);
 }
 
-async function saveRateHistory(data) {
-  return fileMutex.runExclusive(async () => {
-    try {
-      const historyStr = await fs.readFile(HISTORY_FILE, 'utf8');
-      const history = JSON.parse(historyStr);
-      history.push({
-        timestamp: new Date().toISOString(),
-        date: new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }),
-        giaMuaGoc: data.giaMuaGoc,
-        giaBanGoc: data.giaBanGoc,
-        usdtVndPrice: data.usdtVndPrice,
-        usdtAedPrice: data.usdtAedPrice
-      });
-      if (history.length > 500) history.shift();
-      await fs.writeFile(HISTORY_FILE, JSON.stringify(history, null, 2), 'utf8');
-    } catch (err) {}
-  });
+async function updateTransactionStatus(txId, status) {
+  const store = loadStore();
+  const idx = store.transactions.findIndex(t => t.id === txId);
+  if (idx === -1) return null;
+  store.transactions[idx].status = status;
+  store.transactions[idx].updatedAt = new Date().toISOString();
+  saveStore(store);
+  return store.transactions[idx];
 }
 
-async function getDailySummary() {
-  try {
-    const txs = await getStoredTransactions();
-    const todayStr = new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
-    let count = 0;
-    let totalProfit = 0;
-    let totalBuyAed = 0;
-    let totalSellAed = 0;
-
-    txs.forEach(tx => {
-      const txDateStr = tx.createdAt
-        ? new Date(tx.createdAt).toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })
-        : tx.date;
-
-      if (txDateStr === todayStr && tx.status === 'SUCCESS') {
-        count++;
-        totalProfit += (tx.profit || 0);
-        if (tx.type === 'MUA') totalBuyAed += (tx.amount || 0);
-        else if (tx.type === 'BAN') totalSellAed += (tx.amount || 0);
-      }
+function trackUser(msg) {
+  if (!msg || !msg.from || !msg.from.id) return;
+  const store = loadStore();
+  const exists = store.users.some(u => u.id === msg.from.id);
+  if (!exists) {
+    store.users.push({
+      id: msg.from.id,
+      name: [msg.from.first_name, msg.from.last_name].filter(Boolean).join(' ') || 'Khách',
+      username: msg.from.username || '',
+      firstSeen: new Date().toISOString()
     });
-
-    let strategyAdvice = "";
-    const netFlow = totalBuyAed - totalSellAed;
-
-    if (netFlow > 5000) {
-      strategyAdvice = `💡 **GỢI Ý CHIẾN LƯỢC:** Khách **MUA AED nhiều hơn** (Thiếu hụt ~${netFlow.toLocaleString('vi-VN')} AED).\n` +
-                       `👉 *Gợi ý: Lên sàn P2P dùng **VNĐ để gom thêm USDT** nhằm bổ sung thanh khoản!*`;
-    } else if (netFlow < -5000) {
-      strategyAdvice = `💡 **GỢI Ý CHIẾN LƯỢC:** Khách **BÁN AED nhiều hơn** (Dư thừa ~${Math.abs(netFlow).toLocaleString('vi-VN')} AED).\n` +
-                       `👉 *Gợi ý: Lên sàn P2P **bán bớt USDT/AED lấy VNĐ** về để thu hồi vốn và tối ưu dòng tiền!*`;
-    } else {
-      strategyAdvice = `💡 **GỢI Ý CHIẾN LƯỢC:** Dòng tiền giao dịch cân bằng giữa mua và bán. Tiếp tục duy trì tỷ giá hiện tại.`;
-    }
-
-    return { count, totalProfit, totalBuyAed, totalSellAed, strategyAdvice };
-  } catch (err) {
-    return { count: 0, totalProfit: 0, totalBuyAed: 0, totalSellAed: 0, strategyAdvice: "" };
+    saveStore(store);
   }
 }
 
-function parseInputAmount(text) {
-  if (!text) return null;
-  let clean = text.toLowerCase().trim();
-  clean = clean.replace(/aed/g, '').replace(/vnd/g, '').replace(/đ/g, '').trim();
-  clean = clean.replace(/,/g, '').replace(/\./g, '');
-
-  if (clean.endsWith('k')) {
-    const num = parseFloat(clean.replace('k', ''));
-    return isNaN(num) ? null : { amount: num * 1000, isVnd: false };
-  }
-  if (clean.endsWith('tr') || clean.endsWith('m') || clean.includes('trieu') || clean.includes('triệu')) {
-    const num = parseFloat(clean.replace('tr', '').replace('m', '').replace('trieu', '').replace('triệu', '').trim());
-    return isNaN(num) ? null : { amount: num * 1000000, isVnd: true };
-  }
-  const num = parseFloat(clean);
-  if (isNaN(num) || num <= 0) return null;
-  return { amount: num, isVnd: num >= 100000 };
+// ==========================================
+// 3. QUÉT GIÁ GỐC THEO 3 MỐC & ĐIỀU KIỆN THƯƠNG NHÂN
+// ==========================================
+function isBankText(str) {
+  const s = String(str || '').toLowerCase();
+  return (
+    s.includes('bank') ||
+    s.includes('transfer') ||
+    s.includes('chuyển khoản') ||
+    s.includes('ngân hàng') ||
+    s.includes('vietcombank') ||
+    s.includes('techcombank') ||
+    s.includes('mbbank') ||
+    s.includes('emirates') ||
+    s.includes('mashreq') ||
+    s.includes('fab') ||
+    s.includes('adcb')
+  );
 }
 
-async function getBinanceP2PData(fiat, tradeType, transAmount = null) {
+async function getBankPayTypesForFiat(fiat) {
+  const key = String(fiat || '').toUpperCase();
+  if (bankPayTypeCache.has(key)) {
+    return bankPayTypeCache.get(key);
+  }
+
   try {
-    const payload = { fiat, page: 1, rows: 10, tradeType, asset: 'USDT', countries: [], payTypes: ["BANK"] };
-    if (transAmount && transAmount > 0) payload.transAmount = Math.round(transAmount).toString();
-    const response = await axios.post('https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search', payload, { timeout: 3500 });
-    return response.data?.data || [];
-  } catch (error) { return []; }
+    const url = `https://p2p.binance.com/bapi/c2c/v2/public/c2c/adv/filter-conditions?fiat=${encodeURIComponent(key)}`;
+    const res = await axios.get(url, { headers: P2P_HEADERS, timeout: 8000 });
+    const methods = (res.data && res.data.data && Array.isArray(res.data.data.tradeMethods))
+      ? res.data.data.tradeMethods
+      : [];
+
+    const bankCodes = methods
+      .filter(m => isBankText(`${m.tradeMethodName || ''} ${m.tradeMethodShortName || ''} ${m.identifier || ''}`))
+      .map(m => m.identifier)
+      .filter(Boolean);
+
+    bankPayTypeCache.set(key, bankCodes);
+    return bankCodes;
+  } catch (err) {
+    console.warn(`⚠️ Không lấy được danh sách bank payTypes cho ${key}:`, err && err.message ? err.message : err);
+    return [];
+  }
 }
 
-function getSmartMerchantAndPrice(list, targetVndAmount = null) {
-  if (!list || list.length === 0) return { price: 0, nickName: 'Không rõ' };
+function adHasBankMethod(adv, bankCodesSet) {
+  const methods = Array.isArray(adv && adv.tradeMethods) ? adv.tradeMethods : [];
+  if (!methods.length) return false;
+  return methods.some(m => {
+    const id = String(m.identifier || '');
+    if (bankCodesSet && bankCodesSet.size > 0 && bankCodesSet.has(id)) return true;
+    return isBankText(`${m.tradeMethodName || ''} ${m.tradeMethodShortName || ''} ${id}`);
+  });
+}
 
-  const validAdvs = list.filter(item => {
-    const isGoodRate = (item?.advertiser?.monthOrderFinishRate || 0) >= 0.85;
+function isVerifiedMerchant(advertiser) {
+  if (!advertiser) return false;
+  const pubType = String(advertiser.publisherType || '').toLowerCase();
+  const userType = String(advertiser.userType || '').toLowerCase();
+  const proMerchant = Boolean(advertiser.proMerchant);
+  const isMerchantFlag = Boolean(advertiser.isMerchant);
+  return (
+    pubType === 'merchant' ||
+    userType === 'merchant' ||
+    pubType === 'promerchant' ||
+    userType === 'promerchant' ||
+    proMerchant ||
+    isMerchantFlag
+  );
+}
 
-    if (targetVndAmount && item?.adv) {
-      const minLimit = parseFloat(item.adv.minSingleTransAmount || 0);
-      const maxLimit = parseFloat(item.adv.maxSingleTransAmount || 0);
-      const fitsLimit = targetVndAmount >= minLimit && targetVndAmount <= maxLimit;
-      return isGoodRate && fitsLimit;
+function hasHighFinishRate(advertiser, minFinishRate) {
+  if (minFinishRate <= 0) return true;
+  if (!advertiser || advertiser.monthFinishRate === undefined || advertiser.monthFinishRate === null) {
+    return false;
+  }
+  const rateVal = Number(advertiser.monthFinishRate);
+  return Number.isFinite(rateVal) && rateVal >= minFinishRate;
+}
+
+async function fetchP2PAdsWithPayload(payload) {
+  const url = 'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/search';
+  const res = await axios.post(url, payload, { headers: P2P_HEADERS, timeout: 8000 });
+  return res.data && Array.isArray(res.data.data) ? res.data.data : [];
+}
+
+function extractQualifiedPrices(adsList, { minFinishRate, requireBankOnAd, bankCodesSet }) {
+  const qualified = [];
+
+  for (const item of adsList) {
+    const adv = item && item.adv ? item.adv : null;
+    const advertiser = item && item.advertiser ? item.advertiser : null;
+    if (!adv || !advertiser) continue;
+
+    const price = Number(adv.price);
+    if (!Number.isFinite(price) || price <= 0) continue;
+
+    if (CONFIG.MERCHANT_FILTER.requireVerifiedMerchant && !isVerifiedMerchant(advertiser)) {
+      continue;
     }
 
-    return isGoodRate;
+    if (!hasHighFinishRate(advertiser, minFinishRate)) {
+      continue;
+    }
+
+    if (requireBankOnAd && !adHasBankMethod(adv, bankCodesSet)) {
+      continue;
+    }
+
+    qualified.push(price);
+  }
+
+  return qualified;
+}
+
+async function querySingleTierPrice({
+  asset,
+  fiat,
+  tradeType,
+  transAmount = null,
+  bankOnly = true,
+  rows = 20
+}) {
+  const cacheKey = `${asset}:${fiat}:${tradeType}:${transAmount || 'ALL'}:${bankOnly ? 'BANK' : 'ANY'}`;
+  const cached = priceCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.price;
+  }
+
+  const bankCodes = bankOnly ? await getBankPayTypesForFiat(fiat) : [];
+  const bankCodesSet = new Set(bankCodes);
+
+  // Không ép publisherType lên payload để tránh API trả thiếu dữ liệu; lọc chuẩn merchant phía dưới
+  const buildPayload = (useBank, amountFilter) => ({
+    asset,
+    fiat,
+    tradeType,
+    page: 1,
+    rows,
+    payTypes: useBank ? bankCodes : [],
+    ...(amountFilter ? { transAmount: amountFilter } : {})
   });
 
-  const targetList = validAdvs.length > 0 ? validAdvs : list;
-  const topItem = targetList[0];
+  let rawAds = [];
+  const primaryPayload = buildPayload(bankOnly, transAmount);
+  try {
+    rawAds = await fetchP2PAdsWithPayload(primaryPayload);
+  } catch (err) {
+    rawAds = await fetchP2PAdsWithPayload(primaryPayload);
+  }
 
+  // Bước 1: Thương nhân xác minh + Tỷ lệ hoàn thành >= 90% + Giao dịch ngân hàng
+  let prices = extractQualifiedPrices(rawAds, {
+    minFinishRate: CONFIG.MERCHANT_FILTER.minFinishRateStrict,
+    requireBankOnAd: bankOnly,
+    bankCodesSet
+  });
+
+  // Bước 2: Vẫn giữ thương nhân xác minh + Giao dịch ngân hàng, tỷ lệ hoàn thành >= 85%
+  if (!prices.length) {
+    prices = extractQualifiedPrices(rawAds, {
+      minFinishRate: CONFIG.MERCHANT_FILTER.minFinishRateRelaxed,
+      requireBankOnAd: bankOnly,
+      bankCodesSet
+    });
+  }
+
+  // Bước 3: Lấy danh sách không lọc payTypes ở payload (trong trường hợp mã bank thay đổi),
+  // vẫn BẮT BUỘC đủ điều kiện thương nhân xác minh + tỷ lệ hoàn thành cao + giao dịch ngân hàng
+  if (!prices.length && bankOnly) {
+    const adsNoPayFilter = await fetchP2PAdsWithPayload(buildPayload(false, transAmount));
+    prices = extractQualifiedPrices(adsNoPayFilter, {
+      minFinishRate: CONFIG.MERCHANT_FILTER.minFinishRateStrict,
+      requireBankOnAd: true,
+      bankCodesSet
+    });
+    if (!prices.length) {
+      prices = extractQualifiedPrices(adsNoPayFilter, {
+        minFinishRate: CONFIG.MERCHANT_FILTER.minFinishRateRelaxed,
+        requireBankOnAd: true,
+        bankCodesSet
+      });
+    }
+  }
+
+  if (!prices.length) {
+    throw new Error(`Không có thương nhân đạt điều kiện cho ${asset}/${fiat} (${tradeType}) mốc ${transAmount || 'ALL'}`);
+  }
+
+  const topSlice = prices.slice(0, Math.min(CONFIG.MERCHANT_FILTER.topCountForAvg, prices.length));
+  const tierPrice = topSlice.reduce((sum, v) => sum + v, 0) / topSlice.length;
+
+  priceCache.set(cacheKey, {
+    price: tierPrice,
+    expiresAt: Date.now() + CONFIG.PRICE_CACHE_TTL_MS
+  });
+
+  return tierPrice;
+}
+
+// Quét đủ 3 cột mốc hạn mức và lấy trung bình cả 3 mốc làm giá gốc
+async function queryBinanceP2PPrice({
+  asset,
+  fiat,
+  tradeType,
+  tiers = null,
+  bankOnly = true,
+  rows = 20
+}) {
+  const activeTiers = Array.isArray(tiers) && tiers.length
+    ? tiers
+    : (CONFIG.BASE_RATE_TIERS[String(fiat || '').toUpperCase()] || [null]);
+
+  const tierPrices = await Promise.all(
+    activeTiers.map(tierAmount =>
+      querySingleTierPrice({
+        asset,
+        fiat,
+        tradeType,
+        transAmount: tierAmount,
+        bankOnly,
+        rows
+      })
+    )
+  );
+
+  const avgPrice = tierPrices.reduce((sum, v) => sum + v, 0) / tierPrices.length;
   return {
-    price: parseFloat(topItem?.adv?.price || 0),
-    nickName: topItem?.advertiser?.nickName || 'Binance Merchant'
+    avgPrice,
+    tierPrices,
+    tiers: activeTiers
   };
 }
 
-async function getDynamicMarketRates(amountAed = 1000, isSellFlow = false) {
-  const cacheKey = `${amountAed}_${isSellFlow}`;
-  const now = Date.now();
-  if (cachedData && cachedData[cacheKey] && (now - cachedData[cacheKey].time < CACHE_DURATION)) {
-    return cachedData[cacheKey].data;
-  }
-
+async function getMarketBaseRates() {
+  const bankFlag = CONFIG.MERCHANT_FILTER.requireBankPayment;
   try {
-    const estimatedVnd = amountAed * 7000;
-    let vndTradeType, aedTradeType;
-
-    if (isSellFlow) {
-      vndTradeType = 'SELL';
-      aedTradeType = 'BUY';
-    } else {
-      vndTradeType = 'BUY';
-      aedTradeType = 'SELL';
-    }
-
-    const [vndList, aedList] = await Promise.all([
-      getBinanceP2PData('VND', vndTradeType, estimatedVnd),
-      getBinanceP2PData('AED', aedTradeType, amountAed)
+    const [vndBuyRes, vndSellRes, aedBuyRes, aedSellRes] = await Promise.all([
+      queryBinanceP2PPrice({
+        asset: 'USDT',
+        fiat: 'VND',
+        tradeType: 'BUY',
+        tiers: CONFIG.BASE_RATE_TIERS.VND,
+        bankOnly: bankFlag
+      }),
+      queryBinanceP2PPrice({
+        asset: 'USDT',
+        fiat: 'VND',
+        tradeType: 'SELL',
+        tiers: CONFIG.BASE_RATE_TIERS.VND,
+        bankOnly: bankFlag
+      }),
+      queryBinanceP2PPrice({
+        asset: 'USDT',
+        fiat: 'AED',
+        tradeType: 'BUY',
+        tiers: CONFIG.BASE_RATE_TIERS.AED,
+        bankOnly: bankFlag
+      }),
+      queryBinanceP2PPrice({
+        asset: 'USDT',
+        fiat: 'AED',
+        tradeType: 'SELL',
+        tiers: CONFIG.BASE_RATE_TIERS.AED,
+        bankOnly: bankFlag
+      })
     ]);
 
-    if (!vndList.length || !aedList.length) return cachedData ? Object.values(cachedData)[0]?.data : null;
-
-    const vndInfo = getSmartMerchantAndPrice(vndList, estimatedVnd);
-    const aedInfo = getSmartMerchantAndPrice(aedList, amountAed);
-
-    if (!vndInfo.price || !aedInfo.price) return cachedData ? Object.values(cachedData)[0]?.data : null;
-
-    const result = {
-      giaMuaGoc: Math.round(vndInfo.price / aedInfo.price),
-      giaBanGoc: Math.round(vndInfo.price / aedInfo.price),
-      usdtVndPrice: vndInfo.price,
-      usdtAedPrice: aedInfo.price,
-      merchantVnd: vndInfo.nickName,
-      merchantAed: aedInfo.nickName
+    return {
+      source: 'BINANCE_P2P_3TIERS',
+      usdtToVndBuy: vndBuyRes.avgPrice,
+      usdtToVndSell: vndSellRes.avgPrice,
+      usdtToAedBuy: aedBuyRes.avgPrice,
+      usdtToAedSell: aedSellRes.avgPrice,
+      details: {
+        vndBuyRes,
+        vndSellRes,
+        aedBuyRes,
+        aedSellRes
+      }
     };
-
-    if (!cachedData) cachedData = {};
-    cachedData[cacheKey] = { data: result, time: now };
-
-    saveRateHistory(result).catch(() => {});
-    return result;
-  } catch (err) { return cachedData ? Object.values(cachedData)[0]?.data : null; }
+  } catch (err) {
+    console.error('❌ Lỗi lấy giá BINANCE_P2P 3 mốc (chuyển sang FALLBACK):', err && err.message ? err.message : err);
+    return {
+      source: 'FALLBACK',
+      ...CONFIG.FALLBACK_RATES,
+      details: null
+    };
+  }
 }
 
-function calculateBuy(amount, data) {
-  let profitMargin = 60;
-  if (amount <= 1000) profitMargin = 230;
-  else if (amount <= 5000) profitMargin = 180;
-  else if (amount <= 10000) profitMargin = 120;
-  else if (amount <= 50000) profitMargin = 80;
-
-  const baseRate = Math.ceil(((data.usdtVndPrice / data.usdtAedPrice) + profitMargin) / 10) * 10;
-  const totalVnd = baseRate * amount;
-  const totalLoi = profitMargin * amount;
-  const usdtAedNeeded = (amount / data.usdtAedPrice).toFixed(2);
-
-  return { giaBao: baseRate, totalVnd, usdtAedNeeded, totalLoi, profitMargin };
+function getProfitTierByEquivalentAed(equivAed) {
+  const absVal = Math.abs(Number(equivAed) || 0);
+  for (const tier of CONFIG.PROFIT_TIERS) {
+    if (absVal <= tier.maxAed) return tier;
+  }
+  return CONFIG.PROFIT_TIERS[CONFIG.PROFIT_TIERS.length - 1];
 }
 
-function calculateSell(amount, data) {
-  let sellMargin = 60;
-  if (amount <= 1000) sellMargin = 230;
-  else if (amount <= 5000) sellMargin = 180;
-  else if (amount <= 10000) sellMargin = 120;
-  else if (amount <= 50000) sellMargin = 80;
-
-  let giaBao = Math.floor(((data.usdtVndPrice / data.usdtAedPrice) - sellMargin) / 10) * 10;
-  const tongChi = giaBao * amount;
-  const totalLoi = sellMargin * amount;
-  const usdtAedNeeded = (amount / data.usdtAedPrice).toFixed(2);
-
-  return { giaBao, tongChi, usdtAedNeeded, totalLoi, sellMargin };
+function getFixedProfitVndByEquivalentAed(equivAed) {
+  return getProfitTierByEquivalentAed(equivAed).profitVnd;
 }
 
-async function buildPriceReport(tagLine = "") {
-  const data = await getDynamicMarketRates(1000, false);
-  if (!data) return "⚠️ Không thể kết nối API Binance!";
+function roundVndRate(rawRate, side, step = CONFIG.RATE_ROUND_STEP_VND) {
+  if (side === 'CUSTOMER_BUY') {
+    return Math.ceil(rawRate / step) * step;
+  }
+  return Math.floor(rawRate / step) * step;
+}
 
-  const r500 = { mua: calculateBuy(500, data).giaBao, ban: calculateSell(500, data).giaBao };
-  const r2000 = { mua: calculateBuy(2000, data).giaBao, ban: calculateSell(2000, data).giaBao };
-  const r7500 = { mua: calculateBuy(7500, data).giaBao, ban: calculateSell(7500, data).giaBao };
-  const r20000 = { mua: calculateBuy(20000, data).giaBao, ban: calculateSell(20000, data).giaBao };
-  const r50000 = { mua: calculateBuy(50001, data).giaBao, ban: calculateSell(50001, data).giaBao };
+function calcFixedPlusFeeVndRate({ baseVndRate, txFeePct, profitVndPerUnit, side }) {
+  const feeFactor = side === 'CUSTOMER_BUY'
+    ? (1 + txFeePct / 100)
+    : Math.max(0, 1 - txFeePct / 100);
 
-  const summary = await getDailySummary();
-  const timeStr = new Date().toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false });
-  const dateStr = new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+  const rawRate = side === 'CUSTOMER_BUY'
+    ? (baseVndRate * feeFactor + profitVndPerUnit)
+    : Math.max(0, baseVndRate * feeFactor - profitVndPerUnit);
 
-  return `📊 **BÁO CÁO QUẢN TRỊ (BOT MẸ - V3.7)**\n(${timeStr} ${dateStr})\n\n` +
-    `📌 *${tagLine || "Báo cáo Giờ Vàng"}*\n\n` +
-    `🟢 Giá mua gốc sàn: 1 AED = ${data.giaMuaGoc.toLocaleString('vi-VN')} VNĐ\n` +
-    `🔴 Giá bán gốc sàn: 1 AED = ${data.giaBanGoc.toLocaleString('vi-VN')} VNĐ\n\n` +
-    `${summary.strategyAdvice}\n\n` +
-    `🛠 **TỶ GIÁ THEO 5 MỐC SỐ LƯỢNG:**\n` +
-    `🔹 **≤ 1.000 AED (Lãi 230đ):**\n  • Mua: ${r500.mua.toLocaleString('vi-VN')} | Bán: ${r500.ban.toLocaleString('vi-VN')}\n` +
-    `🔹 **1.001 - 5.000 AED (Lãi 180đ):**\n  • Mua: ${r2000.mua.toLocaleString('vi-VN')} | Bán: ${r2000.ban.toLocaleString('vi-VN')}\n` +
-    `🔹 **5.001 - 10.000 AED (Lãi 120đ):**\n  • Mua: ${r7500.mua.toLocaleString('vi-VN')} | Bán: ${r7500.ban.toLocaleString('vi-VN')}\n` +
-    `🔹 **10.001 - 50.000 AED (Lãi 80đ):**\n  • Mua: ${r20000.mua.toLocaleString('vi-VN')} | Bán: ${r20000.ban.toLocaleString('vi-VN')}\n` +
-    `🔹 **≥ 50.001 AED (Lãi 60đ):**\n  • Mua: ${r50000.mua.toLocaleString('vi-VN')} | Bán: ${r50000.ban.toLocaleString('vi-VN')}`;
+  const quotedRate = roundVndRate(rawRate, side);
+  const feePerUnitVnd = baseVndRate * (txFeePct / 100);
+
+  return {
+    quotedRate,
+    txFeePct,
+    profitVndPerUnit,
+    feePerUnitVnd
+  };
+}
+
+// ==========================================
+// 4. TÍNH BÁO GIÁ (LÃI CỐ ĐỊNH + PHÍ 0.5%, CHUẨN SỐ TIỀN KHÁCH NHẬP)
+// ==========================================
+async function buildQuote({ flow, amount, inputMode = 'UNIT', targetCurrency = 'VND' }) {
+  const rates = await getMarketBaseRates();
+
+  if (flow === 'BUY_AED') {
+    const baseVndPerAed = rates.usdtToVndBuy / Math.max(rates.usdtToAedSell, 0.01);
+    const txFeePct = CONFIG.TX_FEE_PCT.AED_VND;
+
+    if (inputMode === 'FIAT_VND') {
+      const totalVnd = Math.round(Number(amount));
+      const estAed = totalVnd / Math.max(baseVndPerAed, 1);
+      const profitVndPerUnit = getFixedProfitVndByEquivalentAed(estAed);
+      const calc = calcFixedPlusFeeVndRate({
+        baseVndRate: baseVndPerAed,
+        txFeePct,
+        profitVndPerUnit,
+        side: 'CUSTOMER_BUY'
+      });
+
+      const aedQty = Number((totalVnd / Math.max(calc.quotedRate, 1)).toFixed(2));
+      const estProfitVnd = Math.round(aedQty * profitVndPerUnit);
+      const estFeeVnd = Math.round(aedQty * calc.feePerUnitVnd);
+
+      return {
+        flow: 'BUY_AED',
+        txTypeLabel: 'MUA',
+        unitLabel: 'AED',
+        amount: aedQty,
+        rateDisplay: `${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/AED`,
+        totalDisplay: `${totalVnd.toLocaleString('vi-VN')} VNĐ`,
+        actionSummary: `Khách chuyển đúng: ${totalVnd.toLocaleString('vi-VN')} VNĐ → Trả ${aedQty.toLocaleString('vi-VN')} AED`,
+        profitVndPerUnit,
+        txFeePct,
+        estProfitVnd,
+        estFeeVnd,
+        customerText:
+          `🟢 MUA ${aedQty.toLocaleString('vi-VN')} AED\n\n` +
+          `Tỷ giá: ${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/AED\n` +
+          `👉 Tổng thanh toán: ${totalVnd.toLocaleString('vi-VN')} VNĐ\n\n` +
+          `⚠️ Báo giá tự động hủy sau 30 phút!`
+      };
+    }
+
+    const aedQty = Number(Number(amount).toFixed(2));
+    const profitVndPerUnit = getFixedProfitVndByEquivalentAed(aedQty);
+    const calc = calcFixedPlusFeeVndRate({
+      baseVndRate: baseVndPerAed,
+      txFeePct,
+      profitVndPerUnit,
+      side: 'CUSTOMER_BUY'
+    });
+
+    const totalVnd = Math.round(aedQty * calc.quotedRate);
+    const estProfitVnd = Math.round(aedQty * profitVndPerUnit);
+    const estFeeVnd = Math.round(aedQty * calc.feePerUnitVnd);
+
+    return {
+      flow: 'BUY_AED',
+      txTypeLabel: 'MUA',
+      unitLabel: 'AED',
+      amount: aedQty,
+      rateDisplay: `${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/AED`,
+      totalDisplay: `${totalVnd.toLocaleString('vi-VN')} VNĐ`,
+      actionSummary: `Khách chuyển vào: ${totalVnd.toLocaleString('vi-VN')} VNĐ → Trả ${aedQty.toLocaleString('vi-VN')} AED`,
+      profitVndPerUnit,
+      txFeePct,
+      estProfitVnd,
+      estFeeVnd,
+      customerText:
+        `🟢 MUA ${aedQty.toLocaleString('vi-VN')} AED\n\n` +
+        `Tỷ giá: ${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/AED\n` +
+        `👉 Tổng thanh toán: ${totalVnd.toLocaleString('vi-VN')} VNĐ\n\n` +
+        `⚠️ Báo giá tự động hủy sau 30 phút!`
+    };
+  }
+
+  if (flow === 'SELL_AED') {
+    const baseVndPerAed = rates.usdtToVndSell / Math.max(rates.usdtToAedBuy, 0.01);
+    const txFeePct = CONFIG.TX_FEE_PCT.AED_VND;
+
+    if (inputMode === 'FIAT_VND') {
+      const totalVnd = Math.round(Number(amount));
+      const estAed = totalVnd / Math.max(baseVndPerAed, 1);
+      const profitVndPerUnit = getFixedProfitVndByEquivalentAed(estAed);
+      const calc = calcFixedPlusFeeVndRate({
+        baseVndRate: baseVndPerAed,
+        txFeePct,
+        profitVndPerUnit,
+        side: 'CUSTOMER_SELL'
+      });
+
+      const aedQty = Number((totalVnd / Math.max(calc.quotedRate, 1)).toFixed(2));
+      const estProfitVnd = Math.round(aedQty * profitVndPerUnit);
+      const estFeeVnd = Math.round(aedQty * calc.feePerUnitVnd);
+
+      return {
+        flow: 'SELL_AED',
+        txTypeLabel: 'BAN',
+        unitLabel: 'AED',
+        amount: aedQty,
+        rateDisplay: `${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/AED`,
+        totalDisplay: `${totalVnd.toLocaleString('vi-VN')} VNĐ`,
+        actionSummary: `Nhận ${aedQty.toLocaleString('vi-VN')} AED → Chuyển trả khách đúng: ${totalVnd.toLocaleString('vi-VN')} VNĐ`,
+        profitVndPerUnit,
+        txFeePct,
+        estProfitVnd,
+        estFeeVnd,
+        customerText:
+          `🔴 BÁN ${aedQty.toLocaleString('vi-VN')} AED\n\n` +
+          `Tỷ giá: ${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/AED\n` +
+          `👉 Tổng nhận về: ${totalVnd.toLocaleString('vi-VN')} VNĐ\n\n` +
+          `⚠️ Báo giá tự động hủy sau 30 phút!`
+      };
+    }
+
+    const aedQty = Number(Number(amount).toFixed(2));
+    const profitVndPerUnit = getFixedProfitVndByEquivalentAed(aedQty);
+    const calc = calcFixedPlusFeeVndRate({
+      baseVndRate: baseVndPerAed,
+      txFeePct,
+      profitVndPerUnit,
+      side: 'CUSTOMER_SELL'
+    });
+
+    const totalVnd = Math.round(aedQty * calc.quotedRate);
+    const estProfitVnd = Math.round(aedQty * profitVndPerUnit);
+    const estFeeVnd = Math.round(aedQty * calc.feePerUnitVnd);
+
+    return {
+      flow: 'SELL_AED',
+      txTypeLabel: 'BAN',
+      unitLabel: 'AED',
+      amount: aedQty,
+      rateDisplay: `${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/AED`,
+      totalDisplay: `${totalVnd.toLocaleString('vi-VN')} VNĐ`,
+      actionSummary: `Cần chuyển trả khách: ${totalVnd.toLocaleString('vi-VN')} VNĐ`,
+      profitVndPerUnit,
+      txFeePct,
+      estProfitVnd,
+      estFeeVnd,
+      customerText:
+        `🔴 BÁN ${aedQty.toLocaleString('vi-VN')} AED\n\n` +
+        `Tỷ giá: ${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/AED\n` +
+        `👉 Tổng nhận về: ${totalVnd.toLocaleString('vi-VN')} VNĐ\n\n` +
+        `⚠️ Báo giá tự động hủy sau 30 phút!`
+    };
+  }
+
+  if (flow === 'BUY_USDT') {
+    const txFeePct = CONFIG.TX_FEE_PCT.BUY_USDT;
+    const vndPerAedApprox = rates.usdtToVndBuy / Math.max(rates.usdtToAedSell, 0.01);
+
+    if (inputMode === 'FIAT_AED') {
+      const totalAed = Number(Number(amount).toFixed(2));
+      const profitVndPerUnit = getFixedProfitVndByEquivalentAed(totalAed);
+      const profitAedPerUsdt = profitVndPerUnit / Math.max(vndPerAedApprox, 1);
+      const rawAedRate = rates.usdtToAedBuy * (1 + txFeePct / 100) + profitAedPerUsdt;
+      const quotedAedRate = Math.ceil(rawAedRate * 100) / 100;
+
+      const usdtQty = Number((totalAed / Math.max(quotedAedRate, 0.01)).toFixed(2));
+      const estProfitVnd = Math.round(usdtQty * profitVndPerUnit);
+      const feeAed = usdtQty * rates.usdtToAedBuy * (txFeePct / 100);
+      const estFeeVnd = Math.round(
+        feeAed * (rates.usdtToVndSell / Math.max(rates.usdtToAedBuy, 0.01))
+      );
+
+      return {
+        flow: 'BUY_USDT',
+        txTypeLabel: 'MUA_USDT',
+        unitLabel: 'USDT',
+        amount: usdtQty,
+        rateDisplay: `${quotedAedRate.toFixed(2)} AED/USDT`,
+        totalDisplay: `${totalAed.toLocaleString('vi-VN')} AED`,
+        actionSummary: `Khách chuyển đúng: ${totalAed.toLocaleString('vi-VN')} AED → Trả ${usdtQty.toLocaleString('vi-VN')} USDT`,
+        profitVndPerUnit,
+        txFeePct,
+        estProfitVnd,
+        estFeeVnd,
+        customerText:
+          `🪙 MUA ${usdtQty.toLocaleString('vi-VN')} USDT\n\n` +
+          `Tỷ giá: ${quotedAedRate.toFixed(2)} AED/USDT\n` +
+          `👉 Tổng thanh toán: ${totalAed.toLocaleString('vi-VN')} AED\n\n` +
+          `⚠️ Báo giá tự động hủy sau 30 phút!`
+      };
+    }
+
+    if (inputMode === 'FIAT_VND') {
+      const totalVnd = Math.round(Number(amount));
+      const estAed = (totalVnd / Math.max(rates.usdtToVndBuy, 1)) * rates.usdtToAedBuy;
+      const profitVndPerUnit = getFixedProfitVndByEquivalentAed(estAed);
+      const calc = calcFixedPlusFeeVndRate({
+        baseVndRate: rates.usdtToVndBuy,
+        txFeePct,
+        profitVndPerUnit,
+        side: 'CUSTOMER_BUY'
+      });
+
+      const usdtQty = Number((totalVnd / Math.max(calc.quotedRate, 1)).toFixed(2));
+      const estProfitVnd = Math.round(usdtQty * profitVndPerUnit);
+      const estFeeVnd = Math.round(usdtQty * calc.feePerUnitVnd);
+
+      return {
+        flow: 'BUY_USDT',
+        txTypeLabel: 'MUA_USDT',
+        unitLabel: 'USDT',
+        amount: usdtQty,
+        rateDisplay: `${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/USDT`,
+        totalDisplay: `${totalVnd.toLocaleString('vi-VN')} VNĐ`,
+        actionSummary: `Khách chuyển đúng: ${totalVnd.toLocaleString('vi-VN')} VNĐ → Trả ${usdtQty.toLocaleString('vi-VN')} USDT`,
+        profitVndPerUnit,
+        txFeePct,
+        estProfitVnd,
+        estFeeVnd,
+        customerText:
+          `🪙 MUA ${usdtQty.toLocaleString('vi-VN')} USDT\n\n` +
+          `Tỷ giá: ${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/USDT\n` +
+          `👉 Tổng thanh toán: ${totalVnd.toLocaleString('vi-VN')} VNĐ\n\n` +
+          `⚠️ Báo giá tự động hủy sau 30 phút!`
+      };
+    }
+
+    const usdtQty = Number(Number(amount).toFixed(2));
+    const equivAed = usdtQty * rates.usdtToAedBuy;
+    const profitVndPerUnit = getFixedProfitVndByEquivalentAed(equivAed);
+
+    if (targetCurrency === 'AED') {
+      const profitAedPerUsdt = profitVndPerUnit / Math.max(vndPerAedApprox, 1);
+      const rawAedRate = rates.usdtToAedBuy * (1 + txFeePct / 100) + profitAedPerUsdt;
+      const quotedAedRate = Math.ceil(rawAedRate * 100) / 100;
+      const totalAed = Number((usdtQty * quotedAedRate).toFixed(2));
+      const estProfitVnd = Math.round(usdtQty * profitVndPerUnit);
+      const feeAed = usdtQty * rates.usdtToAedBuy * (txFeePct / 100);
+      const estFeeVnd = Math.round(
+        feeAed * (rates.usdtToVndSell / Math.max(rates.usdtToAedBuy, 0.01))
+      );
+
+      return {
+        flow: 'BUY_USDT',
+        txTypeLabel: 'MUA_USDT',
+        unitLabel: 'USDT',
+        amount: usdtQty,
+        rateDisplay: `${quotedAedRate.toFixed(2)} AED/USDT`,
+        totalDisplay: `${totalAed.toLocaleString('vi-VN')} AED`,
+        actionSummary: `Khách chuyển: ${totalAed.toLocaleString('vi-VN')} AED → Trả ${usdtQty.toLocaleString('vi-VN')} USDT`,
+        profitVndPerUnit,
+        txFeePct,
+        estProfitVnd,
+        estFeeVnd,
+        customerText:
+          `🪙 MUA ${usdtQty.toLocaleString('vi-VN')} USDT\n\n` +
+          `Tỷ giá: ${quotedAedRate.toFixed(2)} AED/USDT\n` +
+          `👉 Tổng thanh toán: ${totalAed.toLocaleString('vi-VN')} AED\n\n` +
+          `⚠️ Báo giá tự động hủy sau 30 phút!`
+      };
+    }
+
+    const calc = calcFixedPlusFeeVndRate({
+      baseVndRate: rates.usdtToVndBuy,
+      txFeePct,
+      profitVndPerUnit,
+      side: 'CUSTOMER_BUY'
+    });
+    const totalVnd = Math.round(usdtQty * calc.quotedRate);
+    const estProfitVnd = Math.round(usdtQty * profitVndPerUnit);
+    const estFeeVnd = Math.round(usdtQty * calc.feePerUnitVnd);
+
+    return {
+      flow: 'BUY_USDT',
+      txTypeLabel: 'MUA_USDT',
+      unitLabel: 'USDT',
+      amount: usdtQty,
+      rateDisplay: `${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/USDT`,
+      totalDisplay: `${totalVnd.toLocaleString('vi-VN')} VNĐ`,
+      actionSummary: `Khách chuyển: ${totalVnd.toLocaleString('vi-VN')} VNĐ → Trả ${usdtQty.toLocaleString('vi-VN')} USDT`,
+      profitVndPerUnit,
+      txFeePct,
+      estProfitVnd,
+      estFeeVnd,
+      customerText:
+        `🪙 MUA ${usdtQty.toLocaleString('vi-VN')} USDT\n\n` +
+        `Tỷ giá: ${calc.quotedRate.toLocaleString('vi-VN')} VNĐ/USDT\n` +
+        `👉 Tổng thanh toán: ${totalVnd.toLocaleString('vi-VN')} VNĐ\n\n` +
+        `⚠️ Báo giá tự động hủy sau 30 phút!`
+    };
+  }
+
+  return null;
+}
+
+// ==========================================
+// 5. PHÂN TÍCH LỆNH KHÁCH NHẮN TRÊN BOT CON
+// ==========================================
+function parseAmountToken(rawStr, options = {}) {
+  if (!rawStr) return null;
+  const allowK = options.allowK !== false;
+  const s = rawStr.toLowerCase().replace(/\s+/g, '').replace(/,/g, '.').trim();
+
+  const dMatch = s.match(/^(\d+(?:\.\d+)?)(?:d|aed)$/);
+  if (dMatch) {
+    const val = Number(dMatch[1]);
+    return Number.isFinite(val) && val > 0 ? { value: val, currencyHint: 'AED', hasMultiplier: false } : null;
+  }
+
+  const trMatch = s.match(/^(\d+(?:\.\d+)?)(?:tr|trieu|triệu)$/);
+  if (trMatch) {
+    const val = Number(trMatch[1]) * 1_000_000;
+    return Number.isFinite(val) && val > 0 ? { value: val, currencyHint: 'VND', hasMultiplier: true } : null;
+  }
+
+  const kMatch = s.match(/^(\d+(?:\.\d+)?)k$/);
+  if (kMatch) {
+    if (!allowK) {
+      return { invalidKForVnd: true };
+    }
+    const val = Number(kMatch[1]) * 1_000;
+    return Number.isFinite(val) && val > 0 ? { value: val, currencyHint: 'NON_VND', hasMultiplier: true } : null;
+  }
+
+  const vndMatch = s.match(/^(\d+(?:\.\d+)?)(?:vnd|vnđ)$/);
+  if (vndMatch) {
+    const val = Number(vndMatch[1]);
+    return Number.isFinite(val) && val > 0 ? { value: val, currencyHint: 'VND', hasMultiplier: true } : null;
+  }
+
+  const num = Number(s);
+  return Number.isFinite(num) && num > 0 ? { value: num, currencyHint: null, hasMultiplier: false } : null;
+}
+
+function buildInvalidKForVndMessage() {
+  return '⚠️ Ký hiệu "k" chỉ áp dụng cho dòng tiền không phải VNĐ (AED/USDT). Với VNĐ hãy dùng "tr" (vd: 5tr) hoặc nhập số VNĐ.';
+}
+
+async function parseCustomerCommand(rawText) {
+  const text = (rawText || '').toLowerCase().trim();
+
+  const buyUsdtMatch = text.match(/^(?:mua\s+)?(?:u|usdt)\s+(.+)$/);
+  if (buyUsdtMatch) {
+    const rawRest = buyUsdtMatch[1].trim();
+    const parts = rawRest.split(/\s+/);
+    const firstToken = parts[0];
+    const extraUnit = (parts[1] || '').toLowerCase();
+    const isExplicitVnd = extraUnit.startsWith('vn');
+
+    const parsed =
+      parseAmountToken(rawRest, { allowK: !isExplicitVnd }) ||
+      parseAmountToken(firstToken, { allowK: !isExplicitVnd });
+    if (!parsed) return null;
+    if (parsed.invalidKForVnd) return { unsupportedMessage: buildInvalidKForVndMessage() };
+
+    if (parsed.currencyHint === 'AED' || extraUnit === 'd' || extraUnit === 'aed') {
+      return { flow: 'BUY_USDT', amount: parsed.value, inputMode: 'FIAT_AED', targetCurrency: 'AED' };
+    }
+    if (parsed.currencyHint === 'VND' || isExplicitVnd || parsed.value >= 1_000_000) {
+      return { flow: 'BUY_USDT', amount: parsed.value, inputMode: 'FIAT_VND', targetCurrency: 'VND' };
+    }
+    return { flow: 'BUY_USDT', amount: parsed.value, inputMode: 'UNIT', targetCurrency: 'VND' };
+  }
+
+  const buyAedMatch = text.match(/^(?:mua|a)\s+(.+)$/);
+  if (buyAedMatch) {
+    const parsed = parseAmountToken(buyAedMatch[1], { allowK: true });
+    if (!parsed) return null;
+    if (parsed.invalidKForVnd) return { unsupportedMessage: buildInvalidKForVndMessage() };
+    if (parsed.currencyHint === 'VND' || parsed.value >= 1_000_000) {
+      return { flow: 'BUY_AED', amount: parsed.value, inputMode: 'FIAT_VND', targetCurrency: 'VND' };
+    }
+    return { flow: 'BUY_AED', amount: parsed.value, inputMode: 'UNIT', targetCurrency: 'VND' };
+  }
+
+  const sellAedMatch = text.match(/^(?:ban|bán|b)\s+(.+)$/);
+  if (sellAedMatch) {
+    const parsed = parseAmountToken(sellAedMatch[1], { allowK: true });
+    if (!parsed) return null;
+    if (parsed.invalidKForVnd) return { unsupportedMessage: buildInvalidKForVndMessage() };
+    if (parsed.currencyHint === 'VND' || parsed.value >= 1_000_000) {
+      return { flow: 'SELL_AED', amount: parsed.value, inputMode: 'FIAT_VND', targetCurrency: 'VND' };
+    }
+    return { flow: 'SELL_AED', amount: parsed.value, inputMode: 'UNIT', targetCurrency: 'VND' };
+  }
+
+  return null;
+}
+
+// ==========================================
+// 6. BÁO CÁO NGÀY, THÁNG & TỰ ĐỘNG KHUNG GIỜ VÀNG
+// ==========================================
+async function buildDailySummaryText(targetDateObj = new Date()) {
+  const txs = await getStoredTransactions();
+  const targetStr = targetDateObj.toLocaleDateString('vi-VN', { timeZone: CONFIG.TIMEZONE });
+  const dayTxs = txs.filter(t => {
+    const d = t.createdAt
+      ? new Date(t.createdAt).toLocaleDateString('vi-VN', { timeZone: CONFIG.TIMEZONE })
+      : t.date;
+    return d === targetStr;
+  });
+
+  const successTxs = dayTxs.filter(t => t.status === 'SUCCESS');
+  const pendingTxs = dayTxs.filter(t => t.status === 'PENDING');
+  const cancelledTxs = dayTxs.filter(t => t.status === 'CANCELLED');
+  const dayProfit = successTxs.reduce((acc, cur) => acc + Number(cur.profit || 0), 0);
+  const dayFee = successTxs.reduce((acc, cur) => acc + Number(cur.feeVnd || 0), 0);
+
+  return (
+    `📌 TỔNG KẾT NGÀY ${targetStr}\n` +
+    `• ✅ Thành công: ${successTxs.length} đơn\n` +
+    `• ⏳ Đang chờ: ${pendingTxs.length} | ❌ Đã hủy: ${cancelledTxs.length}\n` +
+    `• 💰 Lời trong ngày: +${Math.round(dayProfit).toLocaleString('vi-VN')} VNĐ\n` +
+    `• 🧾 Phí GD (${CONFIG.TX_FEE_PCT.AED_VND}%) thành công: ${Math.round(dayFee).toLocaleString('vi-VN')} VNĐ`
+  );
+}
+
+async function getMonthlySummary(monthQuery = null) {
+  const txs = await getStoredTransactions();
+  const tz = CONFIG.TIMEZONE;
+
+  const nowParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit'
+  }).formatToParts(new Date());
+
+  let targetYear = (nowParts.find(p => p.type === 'year') || {}).value || '2026';
+  let targetMonth = (nowParts.find(p => p.type === 'month') || {}).value || '12';
+
+  if (monthQuery) {
+    const clean = String(monthQuery).trim();
+    const fullMatch = clean.match(/^(\d{1,2})[\/\-](\d{4})$/);
+    const monthOnlyMatch = clean.match(/^(\d{1,2})$/);
+    if (fullMatch) {
+      targetMonth = fullMatch[1].padStart(2, '0');
+      targetYear = fullMatch[2];
+    } else if (monthOnlyMatch) {
+      targetMonth = monthOnlyMatch[1].padStart(2, '0');
+    }
+  }
+
+  const monthKey = `${targetMonth}/${targetYear}`;
+  let successCount = 0;
+  let pendingCount = 0;
+  let cancelledCount = 0;
+  let totalProfit = 0;
+  let totalFee = 0;
+  let totalBuyAed = 0;
+  let totalSellAed = 0;
+
+  for (const tx of txs) {
+    if (!tx) continue;
+    const dObj = tx.createdAt ? new Date(tx.createdAt) : null;
+    let txMonthKey = '';
+    if (dObj && !Number.isNaN(dObj.getTime())) {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit'
+      }).formatToParts(dObj);
+      const m = (parts.find(p => p.type === 'month') || {}).value || '';
+      const y = (parts.find(p => p.type === 'year') || {}).value || '';
+      txMonthKey = `${m}/${y}`;
+    } else if (tx.date) {
+      const parts = String(tx.date).split('/');
+      if (parts.length === 3) txMonthKey = `${parts[1].padStart(2, '0')}/${parts[2]}`;
+    }
+
+    if (txMonthKey !== monthKey) continue;
+
+    if (tx.status === 'SUCCESS') {
+      successCount++;
+      totalProfit += Number(tx.profit || 0);
+      totalFee += Number(tx.feeVnd || 0);
+      if (tx.type === 'MUA' || tx.type === 'MUA_AED') totalBuyAed += Number(tx.amount || 0);
+      else if (tx.type === 'BAN' || tx.type === 'BAN_AED') totalSellAed += Number(tx.amount || 0);
+    } else if (tx.status === 'PENDING') {
+      pendingCount++;
+    } else if (tx.status === 'CANCELLED') {
+      cancelledCount++;
+    }
+  }
+
+  return {
+    monthKey,
+    successCount,
+    pendingCount,
+    cancelledCount,
+    totalProfit,
+    totalFee,
+    totalBuyAed,
+    totalSellAed
+  };
+}
+
+function buildMonthlySummaryText(m) {
+  return (
+    `🗓 TỔNG KẾT THÁNG ${m.monthKey}\n` +
+    `• ✅ Đơn thành công: ${m.successCount} đơn\n` +
+    `• ⏳ Đang chờ: ${m.pendingCount} | ❌ Đã hủy: ${m.cancelledCount}\n` +
+    `• 🟢 Khách mua AED: ${m.totalBuyAed.toLocaleString('vi-VN')} AED\n` +
+    `• 🔴 Khách bán AED: ${m.totalSellAed.toLocaleString('vi-VN')} AED\n` +
+    `• 💰 Tổng lời tháng: +${Math.round(m.totalProfit).toLocaleString('vi-VN')} VNĐ\n` +
+    `• 🧾 Tổng phí GD (${CONFIG.TX_FEE_PCT.AED_VND}%) tháng: ${Math.round(m.totalFee).toLocaleString('vi-VN')} VNĐ`
+  );
+}
+
+function getLastDayOfMonth(yearNum, monthNum) {
+  return new Date(Date.UTC(yearNum, monthNum, 0)).getUTCDate();
+}
+
+function startPrimeTimeAutoReports() {
+  let lastSentDayKey = '';
+  let lastSentMonthKey = '';
+
+  setInterval(async () => {
+    try {
+      const now = new Date();
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: CONFIG.TIMEZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+      }).formatToParts(now);
+
+      const getPart = (type) => (parts.find(p => p.type === type) || {}).value || '';
+      const dayStr = getPart('day');
+      const monthStr = getPart('month');
+      const yearStr = getPart('year');
+      const hour = Number(getPart('hour'));
+      const minute = Number(getPart('minute'));
+
+      if (hour !== CONFIG.PRIME_HOUR || minute !== CONFIG.PRIME_MINUTE) return;
+
+      const hhmm = `${String(CONFIG.PRIME_HOUR).padStart(2, '0')}:${String(CONFIG.PRIME_MINUTE).padStart(2, '0')}`;
+      const dayKey = `${dayStr}/${monthStr}/${yearStr}`;
+
+      if (lastSentDayKey !== dayKey) {
+        lastSentDayKey = dayKey;
+        const dailyText = await buildDailySummaryText(now);
+        await safeSendMessage(
+          botMe,
+          CONFIG.ADMIN_CHAT_ID,
+          `🌟 TỰ ĐỘNG KHUNG GIỜ VÀNG (${hhmm})\n\n${dailyText}`
+        );
+      }
+
+      const yearNum = Number(yearStr);
+      const monthNum = Number(monthStr);
+      const dayNum = Number(dayStr);
+      const lastDay = getLastDayOfMonth(yearNum, monthNum);
+      const monthKey = `${monthStr}/${yearStr}`;
+
+      if (dayNum === lastDay && lastSentMonthKey !== monthKey) {
+        lastSentMonthKey = monthKey;
+        const mSummary = await getMonthlySummary(monthKey);
+        const monthlyText = buildMonthlySummaryText(mSummary);
+        await safeSendMessage(
+          botMe,
+          CONFIG.ADMIN_CHAT_ID,
+          `🏆 TỰ ĐỘNG TỔNG KẾT CUỐI THÁNG (${hhmm})\n\n${monthlyText}`
+        );
+      }
+    } catch (err) {
+      console.error('❌ Lỗi tự động gửi báo cáo khung giờ vàng:', err && err.message ? err.message : err);
+    }
+  }, 20 * 1000);
+}
+
+async function sendLongText(botInstance, chatId, fullText, extraOptions = {}) {
+  const limit = 3900;
+  if (fullText.length <= limit) {
+    return safeSendMessage(botInstance, chatId, fullText, extraOptions);
+  }
+
+  const lines = fullText.split('\n');
+  let chunk = '';
+  for (const line of lines) {
+    if ((chunk + line + '\n').length > limit) {
+      if (chunk.trim()) await safeSendMessage(botInstance, chatId, chunk.trim(), extraOptions);
+      chunk = line + '\n';
+    } else {
+      chunk += line + '\n';
+    }
+  }
+  if (chunk.trim()) {
+    await safeSendMessage(botInstance, chatId, chunk.trim(), extraOptions);
+  }
 }
 
 async function handleAdminHistory(chatId) {
   try {
     const txs = await getStoredTransactions();
+    const tz = CONFIG.TIMEZONE;
     const now = Date.now();
     const sevenDaysAgo = now - (7 * 24 * 60 * 60 * 1000);
 
-    const recentTxs = txs.filter(tx => {
-      const txTime = tx.createdAt ? new Date(tx.createdAt).getTime() : now;
-      return txTime >= sevenDaysAgo;
-    }).reverse();
+    const recentTxs = txs
+      .filter(tx => {
+        if (!tx) return false;
+        const txTime = tx.createdAt ? new Date(tx.createdAt).getTime() : now;
+        return txTime >= sevenDaysAgo;
+      })
+      .sort((a, b) => {
+        const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return tb - ta;
+      });
 
     if (recentTxs.length === 0) {
-      return botMe.sendMessage(chatId, "📜 Không có lịch sử giao dịch nào trong 7 ngày qua.");
+      return safeSendMessage(botMe, chatId, '📜 Không có lịch sử giao dịch nào trong 7 ngày qua.');
     }
 
-    let msg = `📜 LỊCH SỬ GIAO DỊCH 7 NGÀY QUA (ADMIN)\n\n`;
-    let successCount = 0;
-    let pendingCount = 0;
-    let cancelledCount = 0;
+    const groupedByDay = new Map();
 
-    recentTxs.forEach((tx, idx) => {
-      if (tx.status === 'SUCCESS') successCount++;
-      else if (tx.status === 'PENDING') pendingCount++;
-      else if (tx.status === 'CANCELLED') cancelledCount++;
+    for (const tx of recentTxs) {
+      const dateObj = tx.createdAt ? new Date(tx.createdAt) : new Date();
+      const dayStr = dateObj.toLocaleDateString('vi-VN', { timeZone: tz });
+      const timeStr = dateObj.toLocaleTimeString('vi-VN', { timeZone: tz, hour12: false });
 
-      let statusStr = '⏳ Đang chờ';
-      if (tx.status === 'SUCCESS') statusStr = '✅ Hoàn thành';
-      else if (tx.status === 'CANCELLED') statusStr = '❌ Đã hủy';
+      if (!groupedByDay.has(dayStr)) {
+        groupedByDay.set(dayStr, {
+          dayStr,
+          successCount: 0,
+          pendingCount: 0,
+          cancelledCount: 0,
+          dayProfit: 0,
+          items: []
+        });
+      }
 
-      const dateStr = tx.createdAt ? new Date(tx.createdAt).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' }) : (tx.date || '');
+      const group = groupedByDay.get(dayStr);
+      if (tx.status === 'SUCCESS') {
+        group.successCount++;
+        group.dayProfit += Number(tx.profit || 0);
+      } else if (tx.status === 'PENDING') {
+        group.pendingCount++;
+      } else if (tx.status === 'CANCELLED') {
+        group.cancelledCount++;
+      }
 
-      msg += `${idx + 1}. Mã: ${tx.id}\n` +
-             `   • Loại: ${tx.type} | Số lượng: ${(tx.amount || 0).toLocaleString('vi-VN')} AED\n` +
-             `   • Trạng thái: ${statusStr}\n` +
-             `   • Thời gian: ${dateStr}\n\n`;
-    });
+      let statusLabel = '⏳ Đang chờ';
+      if (tx.status === 'SUCCESS') statusLabel = '✅ Thành công';
+      else if (tx.status === 'CANCELLED') statusLabel = '❌ Đã hủy';
 
-    msg = `📊 TỔNG KẾT 7 NGÀY:\n` +
-          `• ✅ Hoàn thành: ${successCount} đơn\n` +
-          `• ⏳ Đang chờ: ${pendingCount} đơn\n` +
-          `• ❌ Đã hủy: ${cancelledCount} đơn\n\n` +
-          `-----------------------------------\n` + msg;
-
-    if (msg.length > 4000) {
-      msg = msg.substring(0, 3900) + "\n\n...(Danh sách quá dài đã được rút gọn)";
+      const unit = tx.unitLabel || 'AED';
+      group.items.push(
+        `  • Mã: ${tx.id} | ${tx.type} ${(Number(tx.amount) || 0).toLocaleString('vi-VN')} ${unit} | ${statusLabel}\n` +
+        `    🕒 ${timeStr} (${dayStr})`
+      );
     }
 
-    return botMe.sendMessage(chatId, msg);
+    let totalSuccess7d = 0;
+    let totalProfit7d = 0;
+    let body = '📜 LỊCH SỬ GIAO DỊCH THEO NGÀY (7 NGÀY QUA)\n';
+
+    for (const group of groupedByDay.values()) {
+      totalSuccess7d += group.successCount;
+      totalProfit7d += group.dayProfit;
+
+      body +=
+        `\n📅 Ngày ${group.dayStr}\n` +
+        `   • Đơn thành công: ${group.successCount} | Chờ: ${group.pendingCount} | Hủy: ${group.cancelledCount}\n` +
+        `   • Lãi thành công trong ngày: +${Math.round(group.dayProfit).toLocaleString('vi-VN')} VNĐ\n` +
+        `${group.items.join('\n')}\n`;
+    }
+
+    const header =
+      `📊 TỔNG QUAN 7 NGÀY:\n` +
+      `• Tổng đơn thành công: ${totalSuccess7d}\n` +
+      `• Tổng lãi 7 ngày: +${Math.round(totalProfit7d).toLocaleString('vi-VN')} VNĐ\n` +
+      '-----------------------------------\n';
+
+    return sendLongText(botMe, chatId, header + body);
   } catch (err) {
-    return botMe.sendMessage(chatId, "⚠️ Lỗi khi tải lịch sử giao dịch.");
+    console.error('❌ Lỗi tải lịch sử:', err && err.message ? err.message : err);
+    return safeSendMessage(botMe, chatId, '⚠️ Lỗi khi tải lịch sử giao dịch.');
   }
 }
 
-async function handleBotMe(msg) {
-  if (!msg?.text) return;
-  const chatId = msg.chat.id;
-  const userId = msg.from.id.toString();
-  const text = msg.text.trim().toLowerCase();
+// ==========================================
+// 7. SỰ KIỆN BOT CON & BOT MẸ
+// ==========================================
+async function sendQuoteToCustomer(chatId, quote, customerInfo) {
+  const quoteId = 'Q-' + Math.random().toString(36).substring(2, 8).toUpperCase();
+  pendingQuotes.set(quoteId, {
+    ...quote,
+    customer: customerInfo,
+    expiresAt: Date.now() + CONFIG.QUOTE_TTL_MS
+  });
 
-  if (userId !== ADMIN_TELEGRAM_ID) return botMe.sendMessage(chatId, "⛔ Bạn không có quyền truy cập Bot!");
-
-  try {
-    if (text === '/start') {
-      return botMe.sendMessage(chatId, `👑 BOT MẸ QUẢN LÝ (V3.7)\nAdmin ID: ${userId}\n\n• gia\n• thongke\n• tongket\n• lichsu`);
+  return safeSendMessage(botCon, chatId, quote.customerText, {
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: '✅ Chốt Đơn Ngay', callback_data: `CONFIRM_${quoteId}` }],
+        [{ text: '💬 Tư Vấn WhatsApp', url: `https://wa.me/${CONFIG.WHATSAPP_NUMBER}` }]
+      ]
     }
-    if (text === 'lichsu' || text === '/lichsu') {
-      return handleAdminHistory(chatId);
-    }
-    if (text === 'thongke' || text === '/thongke') {
-      const users = await getStoredUsers();
-      return botMe.sendMessage(chatId, `📈 Tổng số khách tương tác: ${users.length} người.`);
-    }
-    if (text === 'tongket' || text === '/tongket') {
-      const summary = await getDailySummary();
-      return botMe.sendMessage(chatId, `📊 TỔNG KẾT HÔM NAY\n📦 Đơn thành công: ${summary.count}\n🟢 Khách mua: ${summary.totalBuyAed.toLocaleString('vi-VN')} AED\n🔴 Khách bán: ${summary.totalSellAed.toLocaleString('vi-VN')} AED\n💵 Lãi ròng: +${Math.round(summary.totalProfit).toLocaleString('vi-VN')} VNĐ\n\n${summary.strategyAdvice}`);
-    }
-    if (text === 'gia' || text === '/gia') {
-      const waitingMsg = await botMe.sendMessage(chatId, `⏳ Đang quét giá động trên Binance P2P...`);
-      const report = await buildPriceReport("Báo cáo theo yêu cầu");
-      return botMe.editMessageText(report, { chat_id: chatId, message_id: waitingMsg.message_id, parse_mode: 'Markdown' });
-    }
-  } catch (err) {
-    console.error("❌ Lỗi xử lý Bot Mẹ:", err.message);
-  }
-}
-
-if (botMe) {
-  botMe.on('callback_query', async (query) => {
-    if (!query?.data) return;
-    const dataParts = query.data.split('_');
-    if (dataParts.length < 2) return;
-
-    const action = dataParts[0];
-    const txId = dataParts.slice(1).join('_');
-    const chatId = query.message.chat.id;
-
-    const txs = await getStoredTransactions();
-    const targetTx = txs.find(t => t.id === txId);
-
-    if (!targetTx || targetTx.status !== 'PENDING') {
-      return botMe.answerCallbackQuery(query.id, { text: "Đơn hàng này đã được xử lý trước đó!" });
-    }
-
-    const oldMessageText = query.message.text || '';
-    if (action === 'SUCCESS') {
-      await recordTransaction({ id: txId, status: 'SUCCESS' });
-      await botMe.editMessageText(`${oldMessageText}\n\n✅ ĐÃ XÁC NHẬN CỘNG DOANH THU THÀNH CÔNG`, { chat_id: chatId, message_id: query.message.message_id });
-    } else if (action === 'CANCEL') {
-      await recordTransaction({ id: txId, status: 'CANCELLED' });
-      await botMe.editMessageText(`${oldMessageText}\n\n❌ ĐÃ HỦY ĐƠN HÀNG`, { chat_id: chatId, message_id: query.message.message_id });
-    }
-    await botMe.answerCallbackQuery(query.id);
   });
 }
 
-async function handleBotCon(msg) {
-  if (!botCon || !msg?.text) return;
-  const chatId = msg.chat.id;
-  const text = msg.text.trim();
+botCon.on('message', async (msg) => {
+  if (!msg || !msg.text || !msg.chat || msg.text.startsWith('/start')) return;
+  trackUser(msg);
 
-  await saveNewUser(chatId);
+  const chatId = msg.chat.id;
+  const fromObj = msg.from || {};
+  const customerName = [fromObj.first_name, fromObj.last_name].filter(Boolean).join(' ') || 'Khách';
 
   try {
-    if (text === '/start') {
-      const welcomeMsg = `🌟 **DỊCH VỤ QUY ĐỔI TIỀN TỆ AED <-> VNĐ (V3.7)** 🌟\n\n💡 Gõ lệnh:\n• \`mua 1000\` hoặc \`mua 40tr\`\n• \`bán 500\` hoặc \`bán 5tr\``;
-      const defaultKeyboard = {
+    const parsed = await parseCustomerCommand(msg.text);
+    if (parsed && parsed.unsupportedMessage) {
+      return safeSendMessage(botCon, chatId, parsed.unsupportedMessage);
+    }
+    if (!parsed) {
+      return safeSendMessage(
+        botCon,
+        chatId,
+        '💡 Gõ lệnh báo giá nhanh:\n' +
+        '• a 1000 / a 1k / a 5tr (Mua AED)\n' +
+        '• b 500 / b 1k / b 5tr (Bán AED)\n' +
+        '• u 500 / u 1k / u 1460d / u 50tr (Mua USDT)'
+      );
+    }
+
+    const quote = await buildQuote(parsed);
+    if (!quote) return;
+
+    await sendQuoteToCustomer(chatId, quote, {
+      id: fromObj.id,
+      name: customerName,
+      username: fromObj.username || ''
+    });
+  } catch (err) {
+    console.error('❌ Lỗi xử lý tin nhắn Bot Con:', err && err.message ? err.message : err);
+    await safeSendMessage(botCon, chatId, '⚠️ Hệ thống đang cập nhật tỷ giá, vui lòng thử lại sau ít giây.');
+  }
+});
+
+botCon.onText(/\/start/, async (msg) => {
+  if (!msg || !msg.chat) return;
+  trackUser(msg);
+  await safeSendMessage(
+    botCon,
+    msg.chat.id,
+    '🌟 DỊCH VỤ QUY ĐỔI TIỀN TỆ (CHÍNH THỨC) 🌟\n\n' +
+    '💡 Lệnh báo giá nhanh:\n' +
+    '• a 1000 / a 1k / a 5tr (Mua AED)\n' +
+    '• b 500 / b 1k / b 5tr (Bán AED)\n' +
+    '• u 500 / u 1k / u 1460d / u 50tr (Mua USDT)',
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '🟢 Mua 1.000 AED', callback_data: 'QUICK_BUY_AED_1000' },
+            { text: '🔴 Bán 1.000 AED', callback_data: 'QUICK_SELL_AED_1000' }
+          ],
+          [
+            { text: '🪙 Mua 1.000 USDT', callback_data: 'QUICK_BUY_USDT_1000' },
+            { text: '💬 Tư Vấn WhatsApp', url: `https://wa.me/${CONFIG.WHATSAPP_NUMBER}` }
+          ]
+        ]
+      }
+    }
+  );
+});
+
+botCon.on('callback_query', async (query) => {
+  if (!query || !query.message || !query.message.chat) return;
+  const data = query.data || '';
+  const chatId = query.message.chat.id;
+  const fromObj = query.from || {};
+  const customerName = [fromObj.first_name, fromObj.last_name].filter(Boolean).join(' ') || 'Khách';
+
+  try {
+    if (data === 'QUICK_BUY_AED_1000') {
+      const q = await buildQuote({ flow: 'BUY_AED', amount: 1000, inputMode: 'UNIT', targetCurrency: 'VND' });
+      await sendQuoteToCustomer(chatId, q, { id: fromObj.id, name: customerName, username: fromObj.username || '' });
+      return safeAnswerCallback(botCon, query.id);
+    }
+
+    if (data === 'QUICK_SELL_AED_1000') {
+      const q = await buildQuote({ flow: 'SELL_AED', amount: 1000, inputMode: 'UNIT', targetCurrency: 'VND' });
+      await sendQuoteToCustomer(chatId, q, { id: fromObj.id, name: customerName, username: fromObj.username || '' });
+      return safeAnswerCallback(botCon, query.id);
+    }
+
+    if (data === 'QUICK_BUY_USDT_1000') {
+      const q = await buildQuote({ flow: 'BUY_USDT', amount: 1000, inputMode: 'UNIT', targetCurrency: 'VND' });
+      await sendQuoteToCustomer(chatId, q, { id: fromObj.id, name: customerName, username: fromObj.username || '' });
+      return safeAnswerCallback(botCon, query.id);
+    }
+
+    if (data.startsWith('CONFIRM_')) {
+      const quoteId = data.replace('CONFIRM_', '');
+      const quote = pendingQuotes.get(quoteId);
+
+      if (!quote || Date.now() > quote.expiresAt) {
+        pendingQuotes.delete(quoteId);
+        return safeAnswerCallback(botCon, query.id, {
+          text: '⚠️ Báo giá đã hết hạn (30 phút), vui lòng nhắn lại để lấy giá mới.',
+          show_alert: true
+        });
+      }
+
+      pendingQuotes.delete(quoteId);
+      const txId = 'TX-' + Math.random().toString(16).substring(2, 10).toUpperCase();
+      const nowIso = new Date().toISOString();
+
+      const txRecord = {
+        id: txId,
+        type: quote.txTypeLabel,
+        unitLabel: quote.unitLabel,
+        amount: quote.amount,
+        rateDisplay: quote.rateDisplay,
+        totalDisplay: quote.totalDisplay,
+        profit: quote.estProfitVnd,
+        feeVnd: quote.estFeeVnd,
+        profitVndPerUnit: quote.profitVndPerUnit,
+        txFeePct: quote.txFeePct,
+        status: 'PENDING',
+        createdAt: nowIso,
+        date: new Date().toLocaleDateString('vi-VN', { timeZone: CONFIG.TIMEZONE }),
+        customer: quote.customer
+      };
+
+      await saveTransaction(txRecord);
+
+      const waText = encodeURIComponent(
+        `Chào anh, em muốn chốt đơn ${txId}: ${quote.txTypeLabel} ${quote.amount.toLocaleString('vi-VN')} ${quote.unitLabel} (${quote.totalDisplay})`
+      );
+
+      await safeSendMessage(botCon, chatId, `✅ Mã đơn: ${txId}\nĐơn hàng đã được gửi tới hệ thống xử lý.`, {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🟢 Mua 1.000 AED", callback_data: "FAST_MUA_1000" }, { text: "🔴 Bán 1.000 AED", callback_data: "FAST_BAN_1000" }],
-            [{ text: "🟢 Mua 10 Triệu VNĐ", callback_data: "FAST_MUA_10M" }, { text: "🔴 Bán 10 Triệu VNĐ", callback_data: "FAST_BAN_10M" }],
-            [{ text: "💬 Tư Vấn WhatsApp", url: `https://wa.me/${WHATSAPP_PHONE}` }]
+            [{ text: '💬 Chốt Trên WhatsApp', url: `https://wa.me/${CONFIG.WHATSAPP_NUMBER}?text=${waText}` }]
           ]
         }
-      };
-      return botCon.sendMessage(chatId, welcomeMsg, { parse_mode: 'Markdown', ...defaultKeyboard });
-    }
+      });
 
-    const muaMatch = text.match(/^(\/)?mua\s+(.+)$/i);
-    if (muaMatch) {
-      const parsed = parseInputAmount(muaMatch[2]);
-      if (parsed) return processBuyQuote(chatId, parsed);
-    }
+      const adminAlert =
+        `🔔 ĐƠN MỚI [${txId}]\n` +
+        `👤 Khách: ${quote.customer.name} (ID: ${quote.customer.id})\n` +
+        `📌 ${quote.txTypeLabel} ${quote.amount.toLocaleString('vi-VN')} ${quote.unitLabel} (Giá: ${quote.rateDisplay} | Lãi: ${quote.profitVndPerUnit}đ/đv | Phí GD: ${quote.txFeePct.toFixed(2)}%)\n` +
+        `• ${quote.actionSummary}\n` +
+        `• Lời ước tính: +${Math.round(quote.estProfitVnd).toLocaleString('vi-VN')} VNĐ | Phí GD: ${Math.round(quote.estFeeVnd).toLocaleString('vi-VN')} VNĐ`;
 
-    const banMatch = text.match(/^(\/)?(?:ban|bán)\s+(.+)$/i);
-    if (banMatch) {
-      const parsed = parseInputAmount(banMatch[2]);
-      if (parsed) return processSellQuote(chatId, parsed);
+      await safeSendMessage(botMe, CONFIG.ADMIN_CHAT_ID, adminAlert, {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '✅ Hoàn Thành', callback_data: `DONE_${txId}` },
+              { text: '❌ Hủy', callback_data: `CANCEL_${txId}` }
+            ]
+          ]
+        }
+      });
+
+      return safeAnswerCallback(botCon, query.id, { text: `Đã tạo mã đơn ${txId}` });
     }
   } catch (err) {
-    console.error("❌ Lỗi xử lý Bot Con:", err.message);
+    console.error('❌ Lỗi callback Bot Con:', err && err.message ? err.message : err);
+    await safeAnswerCallback(botCon, query.id, { text: 'Có lỗi xảy ra, vui lòng thử lại.' });
   }
-}
+});
 
-async function processBuyQuote(chatId, inputObj) {
-  const { amount: inputAmount, isVnd } = inputObj;
+// ==========================================
+// 8. LỆNH QUẢN TRỊ BOT MẸ
+// ==========================================
+botMe.on('message', async (msg) => {
+  if (!msg || !msg.text || !msg.chat) return;
+  if (msg.chat.id !== CONFIG.ADMIN_CHAT_ID) return;
 
-  const roughData = await getDynamicMarketRates(1000, false);
-  if (!roughData) return botCon.sendMessage(chatId, "⚠️ Lỗi kết nối tỷ giá sàn!");
+  const text = msg.text.trim().toLowerCase();
 
-  let aedAmount, totalVnd;
-
-  if (isVnd) {
-    totalVnd = inputAmount;
-    const dummyRes = calculateBuy(1000, roughData);
-    aedAmount = Math.round((totalVnd / dummyRes.giaBao) * 100) / 100;
-  } else {
-    aedAmount = inputAmount;
-  }
-
-  if (aedAmount <= 0) aedAmount = 1;
-
-  const data = await getDynamicMarketRates(aedAmount, false);
-  const res = calculateBuy(aedAmount, data);
-
-  if (isVnd) {
-    res.totalVnd = totalVnd;
-  }
-
-  const quoteId = savePendingQuote({
-    actionType: 'MUA',
-    amount: aedAmount,
-    giaBao: res.giaBao,
-    totalMoney: res.totalVnd,
-    profit: res.totalLoi
-  });
-
-  const msgText = `🟢 **MUA ${aedAmount.toLocaleString('vi-VN')} AED**\n\nTỷ giá: **${res.giaBao.toLocaleString('vi-VN')} VNĐ/AED**\n👉 **Tổng thanh toán: ${res.totalVnd.toLocaleString('vi-VN')} VNĐ**\n\n⚠️ *Báo giá tự động hủy sau 30 phút!*`;
-
-  const buyKeyboard = {
-    reply_markup: {
-      inline_keyboard: [[{ text: "💬 Chốt Đơn Qua WhatsApp", callback_data: `CHOT_${quoteId}` }]]
+  try {
+    if (text === '/start' || text === 'menu') {
+      const hhmm = `${String(CONFIG.PRIME_HOUR).padStart(2, '0')}:${String(CONFIG.PRIME_MINUTE).padStart(2, '0')}`;
+      return await safeSendMessage(
+        botMe,
+        msg.chat.id,
+        `👑 BOT MẸ QUẢN LÝ\n` +
+        `Admin ID: ${CONFIG.ADMIN_CHAT_ID}\n` +
+        `Múi giờ: ${CONFIG.TIMEZONE} | Khung giờ vàng: ${hhmm}\n\n` +
+        `• gia — Xem giá gốc 3 mốc VND/AED & bảng 5 mốc lãi + phí ${CONFIG.TX_FEE_PCT.AED_VND}%\n` +
+        '• thongke — Tổng số khách tương tác\n' +
+        '• tongket — Tổng kết trong ngày\n' +
+        '• tongketthang — Tổng kết lời theo tháng (vd: tongketthang 12/2026)\n' +
+        '• lichsu — Lịch sử 7 ngày chia theo từng ngày'
+      );
     }
-  };
 
-  const sentMsg = await botCon.sendMessage(chatId, msgText, { parse_mode: 'Markdown', ...buyKeyboard });
-  setTimeout(async () => { try { await botCon.deleteMessage(chatId, sentMsg.message_id); } catch (e) {} }, 30 * 60 * 1000);
-}
+    if (text === 'gia') {
+      const r = await getMarketBaseRates();
+      const buyBase = r.usdtToVndBuy / Math.max(r.usdtToAedSell, 0.01);
+      const sellBase = r.usdtToVndSell / Math.max(r.usdtToAedBuy, 0.01);
+      const txFee = CONFIG.TX_FEE_PCT.AED_VND;
 
-async function processSellQuote(chatId, inputObj) {
-  const { amount: inputAmount, isVnd } = inputObj;
+      const formatTierList = (resObj, suffix = '') => {
+        if (!resObj || !Array.isArray(resObj.tierPrices)) return 'N/A';
+        return resObj.tiers
+          .map((t, i) => `${t.toLocaleString('vi-VN')}: ${Number(resObj.tierPrices[i]).toLocaleString('vi-VN')}${suffix}`)
+          .join(' | ');
+      };
 
-  const roughData = await getDynamicMarketRates(1000, true);
-  if (!roughData) return botCon.sendMessage(chatId, "⚠️ Lỗi kết nối tỷ giá sàn!");
+      const detailBlock = r.details
+        ? `• VND Mua (1tr/10tr/100tr): ${formatTierList(r.details.vndBuyRes)} → TB ${Math.round(r.usdtToVndBuy).toLocaleString('vi-VN')}\n` +
+          `• VND Bán (1tr/10tr/100tr): ${formatTierList(r.details.vndSellRes)} → TB ${Math.round(r.usdtToVndSell).toLocaleString('vi-VN')}\n` +
+          `• AED Mua (1k/5k/10k): ${formatTierList(r.details.aedBuyRes)} → TB ${r.usdtToAedBuy.toFixed(4)}\n` +
+          `• AED Bán (1k/5k/10k): ${formatTierList(r.details.aedSellRes)} → TB ${r.usdtToAedSell.toFixed(4)}\n\n`
+        : '';
 
-  let aedAmount, tongChi;
+      const tierLines = CONFIG.PROFIT_TIERS.map((tier) => {
+        const buyCalc = calcFixedPlusFeeVndRate({
+          baseVndRate: buyBase,
+          txFeePct: txFee,
+          profitVndPerUnit: tier.profitVnd,
+          side: 'CUSTOMER_BUY'
+        });
+        const sellCalc = calcFixedPlusFeeVndRate({
+          baseVndRate: sellBase,
+          txFeePct: txFee,
+          profitVndPerUnit: tier.profitVnd,
+          side: 'CUSTOMER_SELL'
+        });
 
-  if (isVnd) {
-    tongChi = inputAmount;
-    const dummyRes = calculateSell(1000, roughData);
-    aedAmount = Math.round((tongChi / dummyRes.giaBao) * 100) / 100;
-  } else {
-    aedAmount = inputAmount;
-  }
+        return (
+          `🔹 ${tier.label} (Lãi ${tier.profitVnd}đ + Phí GD ${txFee.toFixed(2)}%):\n` +
+          `• Mua: ${buyCalc.quotedRate.toLocaleString('vi-VN')} | Bán: ${sellCalc.quotedRate.toLocaleString('vi-VN')}`
+        );
+      }).join('\n');
 
-  if (aedAmount <= 0) aedAmount = 1;
+      const nowTime = new Date().toLocaleTimeString('vi-VN', { timeZone: CONFIG.TIMEZONE, hour12: false });
+      const nowDate = new Date().toLocaleDateString('vi-VN', { timeZone: CONFIG.TIMEZONE });
 
-  const data = await getDynamicMarketRates(aedAmount, true);
-  const res = calculateSell(aedAmount, data);
-
-  if (isVnd) {
-    res.tongChi = tongChi;
-  }
-
-  const quoteId = savePendingQuote({
-    actionType: 'BAN',
-    amount: aedAmount,
-    giaBao: res.giaBao,
-    totalMoney: res.tongChi,
-    profit: res.totalLoi
-  });
-
-  const msgText = `🔴 **BÁN ${aedAmount.toLocaleString('vi-VN')} AED (V3.7)**\n\nTỷ giá: **${res.giaBao.toLocaleString('vi-VN')} VNĐ/AED**\n👉 **Tổng nhận về: ${res.tongChi.toLocaleString('vi-VN')} VNĐ**\n\n⚠️ *Báo giá tự động hủy sau 30 phút!*`;
-
-  const sellKeyboard = {
-    reply_markup: {
-      inline_keyboard: [[{ text: "💬 Chốt Trên WhatsApp", callback_data: `CHOT_${quoteId}` }]]
+      return await safeSendMessage(
+        botMe,
+        msg.chat.id,
+        `📊 BÁO CÁO QUẢN TRỊ (BOT MẸ)\n` +
+        `(${nowTime} ${nowDate}) [${r.source}]\n\n` +
+        `${detailBlock}` +
+        `🟢 Giá mua gốc tham chiếu: ~${Math.round(buyBase).toLocaleString('vi-VN')} VNĐ/AED\n` +
+        `🔴 Giá bán gốc tham chiếu: ~${Math.round(sellBase).toLocaleString('vi-VN')} VNĐ/AED\n\n` +
+        `🛠️ TỶ GIÁ THEO 5 MỐC SỐ LƯỢNG:\n` +
+        `${tierLines}`
+      );
     }
-  };
 
-  const sentMsg = await botCon.sendMessage(chatId, msgText, { parse_mode: 'Markdown', ...sellKeyboard });
-  setTimeout(async () => { try { await botCon.deleteMessage(chatId, sentMsg.message_id); } catch (e) {} }, 30 * 60 * 1000);
-}
+    if (text === 'thongke') {
+      const store = loadStore();
+      return await safeSendMessage(
+        botMe,
+        msg.chat.id,
+        `👥 THỐNG KÊ KHÁCH HÀNG\n` +
+        `• Tổng khách đã tương tác: ${store.users.length}\n` +
+        `• Tổng đơn đã ghi nhận: ${store.transactions.length}`
+      );
+    }
 
-if (botCon) {
-  botCon.on('callback_query', async (query) => {
-    if (!query?.data) return;
-    const chatId = query.message.chat.id;
-    const userId = query.from.id.toString();
-    const userName = query.from.first_name || 'Khách';
-    const data = query.data;
+    if (text === 'tongket') {
+      const summaryText = await buildDailySummaryText(new Date());
+      return await safeSendMessage(botMe, msg.chat.id, summaryText);
+    }
 
-    try {
-      if (data.startsWith('FAST_MUA_')) {
-        await botCon.answerCallbackQuery(query.id);
-        const val = data.replace('FAST_MUA_', '');
-        if (val === '10M') return processBuyQuote(chatId, { amount: 10000000, isVnd: true });
-        return processBuyQuote(chatId, { amount: parseFloat(val), isVnd: false });
+    if (text.startsWith('tongketthang') || text.startsWith('/tongketthang')) {
+      const arg = msg.text.trim().split(/\s+/)[1] || null;
+      const m = await getMonthlySummary(arg);
+      return await safeSendMessage(botMe, msg.chat.id, buildMonthlySummaryText(m));
+    }
+
+    if (text === 'lichsu' || text === '/lichsu') {
+      return await handleAdminHistory(msg.chat.id);
+    }
+  } catch (err) {
+    console.error('❌ Lỗi xử lý lệnh Bot Mẹ:', err && err.message ? err.message : err);
+    await safeSendMessage(botMe, msg.chat.id, '⚠️ Có lỗi xảy ra khi xử lý lệnh.');
+  }
+});
+
+botMe.on('callback_query', async (query) => {
+  if (!query || !query.message || !query.message.chat || query.message.chat.id !== CONFIG.ADMIN_CHAT_ID) return;
+  const data = query.data || '';
+
+  try {
+    if (data.startsWith('DONE_')) {
+      const txId = data.replace('DONE_', '');
+      const updated = await updateTransactionStatus(txId, 'SUCCESS');
+      if (!updated) {
+        return safeAnswerCallback(botMe, query.id, { text: 'Không tìm thấy đơn' });
       }
-      if (data.startsWith('FAST_BAN_')) {
-        await botCon.answerCallbackQuery(query.id);
-        const val = data.replace('FAST_BAN_', '');
-        if (val === '10M') return processSellQuote(chatId, { amount: 10000000, isVnd: true });
-        return processSellQuote(chatId, { amount: parseFloat(val), isVnd: false });
-      }
-
-      if (data.startsWith('CHOT_')) {
-        const quoteId = data.replace('CHOT_', '');
-        const quote = pendingQuotes.get(quoteId);
-
-        if (!quote) {
-          await botCon.answerCallbackQuery(query.id, { text: "Báo giá đã hết hạn hoặc bot vừa khởi động lại, vui lòng báo giá lại!" });
-          return botCon.sendMessage(chatId, "⚠️ Báo giá này đã hết hạn hoặc hệ thống vừa khởi động lại. Vui lòng nhập lệnh báo giá mới.");
+      await safeEditMessageText(
+        botMe,
+        `${query.message.text}\n\n✅ ĐÃ HOÀN THÀNH (+${Math.round(Number(updated.profit || 0)).toLocaleString('vi-VN')} VNĐ)`,
+        {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id
         }
-
-        await botCon.answerCallbackQuery(query.id, { text: "Đã nhận đơn chốt!" });
-
-        const { actionType, amount, giaBao, totalMoney, profit } = quote;
-        const txId = 'TX-' + crypto.randomBytes(4).toString('hex').toUpperCase();
-        const todayStr = new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
-
-        console.log(`📩 Khách [${userName} | ${userId}] bấm chốt đơn ${quoteId} -> tạo ${txId}`);
-
-        // Lưu đơn & gửi báo cho Bot Mẹ ngay lập tức, không chờ gọi API sàn
-        await recordTransaction({
-          id: txId,
-          date: todayStr,
-          type: actionType,
-          amount,
-          giaBao,
-          totalMoney,
-          profit,
-          status: 'PENDING',
-          userId,
-          userName,
-          merchantVnd: 'Đang quét...',
-          merchantAed: 'Đang quét...'
-        });
-
-        const moneyLabel = actionType === 'BAN' ? '• Cần chuyển trả khách' : '• Cần thu từ khách';
-        const adminAlert =
-          `🔔 ĐƠN MỚI [${txId}] (V3.7)\n` +
-          `👤 Khách: ${userName} (ID: ${userId})\n` +
-          `📌 ${actionType} ${Number(amount).toLocaleString('vi-VN')} AED (Giá: ${Number(giaBao).toLocaleString('vi-VN')})\n` +
-          `${moneyLabel}: ${Number(totalMoney).toLocaleString('vi-VN')} VNĐ\n` +
-          `• Lãi: +${Math.round(Number(profit) || 0).toLocaleString('vi-VN')} VNĐ`;
-
-        const adminKeyboard = {
-          reply_markup: {
-            inline_keyboard: [[
-              { text: "✅ Hoàn Thành", callback_data: `SUCCESS_${txId}` },
-              { text: "❌ Hủy", callback_data: `CANCEL_${txId}` }
-            ]]
-          }
-        };
-
-        await sendAdminAlertSafe(adminAlert, adminKeyboard);
-
-        // Quét thương nhân chạy nền sau khi đã báo đơn xong
-        Promise.race([
-          getDynamicMarketRates(amount, actionType === 'BAN'),
-          new Promise(resolve => setTimeout(() => resolve(null), 2500))
-        ]).then(async (currentRates) => {
-          if (currentRates && (currentRates.merchantVnd || currentRates.merchantAed)) {
-            const mVnd = currentRates.merchantVnd || 'Không rõ';
-            const mAed = currentRates.merchantAed || 'Không rõ';
-            await recordTransaction({ id: txId, merchantVnd: mVnd, merchantAed: mAed });
-            await sendAdminAlertSafe(`🏢 Thương nhân [${txId}]: VND = ${mVnd} | AED = ${mAed}`);
-          }
-        }).catch(() => {});
-
-        const wsText = encodeURIComponent(`Chào bạn, tôi muốn chốt đơn [${txId}] ${actionType} ${amount} AED.`);
-        const finalWsUrl = `https://wa.me/${WHATSAPP_PHONE}?text=${wsText}`;
-
-        return botCon.sendMessage(chatId, `✅ Mã đơn: \`${txId}\``, {
-          parse_mode: 'Markdown',
-          reply_markup: { inline_keyboard: [[{ text: "💬 Chốt Trên WhatsApp", url: finalWsUrl }]] }
-        });
-      }
-    } catch (err) {
-      console.error("❌ Lỗi callback_query Bot Con:", err.message);
-      try { await botCon.answerCallbackQuery(query.id, { text: "Có lỗi xảy ra, vui lòng thử lại!" }); } catch (e) {}
+      );
+      return safeAnswerCallback(botMe, query.id, { text: `Đã xác nhận hoàn thành ${txId}` });
     }
-  });
-}
 
-cron.schedule('0 10,15,21 * * *', async () => {
-  try {
-    const report = await buildPriceReport("Báo cáo Giờ Vàng tự động");
-    await sendAdminAlertSafe(report, { parse_mode: 'Markdown' });
-  } catch (err) {}
-}, { timezone: "Asia/Ho_Chi_Minh" });
+    if (data.startsWith('CANCEL_')) {
+      const txId = data.replace('CANCEL_', '');
+      const updated = await updateTransactionStatus(txId, 'CANCELLED');
+      if (!updated) {
+        return safeAnswerCallback(botMe, query.id, { text: 'Không tìm thấy đơn' });
+      }
+      await safeEditMessageText(
+        botMe,
+        `${query.message.text}\n\n❌ ĐÃ HỦY ĐƠN`,
+        {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id
+        }
+      );
+      return safeAnswerCallback(botMe, query.id, { text: `Đã hủy ${txId}` });
+    }
+  } catch (err) {
+    console.error('❌ Lỗi callback Bot Mẹ:', err && err.message ? err.message : err);
+    await safeAnswerCallback(botMe, query.id, { text: 'Lỗi cập nhật trạng thái đơn' });
+  }
+});
 
-cron.schedule('59 23 * * *', async () => {
-  try {
-    const summary = await getDailySummary();
-    const todayStr = new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
-    const msgSummary = `🌙 **TỔNG KẾT CUỐI NGÀY (${todayStr})**\n` +
-      `📦 Tổng đơn thành công: ${summary.count}\n` +
-      `🟢 Khách mua: ${summary.totalBuyAed.toLocaleString('vi-VN')} AED\n` +
-      `🔴 Khách bán: ${summary.totalSellAed.toLocaleString('vi-VN')} AED\n` +
-      `💵 Tổng lãi ròng: +${Math.round(summary.totalProfit).toLocaleString('vi-VN')} VNĐ\n\n` +
-      `${summary.strategyAdvice}`;
-    await sendAdminAlertSafe(msgSummary, { parse_mode: 'Markdown' });
-  } catch (err) {}
-}, { timezone: "Asia/Ho_Chi_Minh" });
-
-botMe.on('polling_error', (error) => console.error("⚠️ Bot Me polling_error:", error.message));
-if (botCon) botCon.on('polling_error', (error) => console.error("⚠️ Bot Con polling_error:", error.message));
-
-botMe.on('message', handleBotMe);
-if (botCon) botCon.on('message', handleBotCon);
-
-console.log(`🚀 Hệ thống P2P Telegram Bot phiên bản 3.7 đã khởi động! (Admin ID: ${ADMIN_TELEGRAM_ID}, Bot Con: ${botCon ? 'ON' : 'OFF'})`);
+startPrimeTimeAutoReports();
+console.log('🚀 Bot chính thức đang chạy...');
