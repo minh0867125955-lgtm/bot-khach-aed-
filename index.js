@@ -24,15 +24,15 @@ const CONFIG = {
     AED: [1_000, 5_000, 10_000] // 1k, 5k, 10k
   },
 
-  // Điều kiện bắt buộc của thương nhân lấy Giá gốc (chưa cộng/trừ phí hay lãi)
+  // Điều kiện lọc tin & thương nhân lấy Giá gốc (chưa cộng/trừ phí hay lãi)
   MERCHANT_FILTER: {
-    requireVerifiedMerchant: true, // Bắt buộc thương nhân xác minh
-    minFinishRateStrict: 0.90, // Tỷ lệ hoàn thành >= 90%
-    minFinishRateRelaxed: 0.85, // Tỷ lệ hoàn thành tối thiểu >= 85%
-    minMonthOrderCount: 20, // Tối thiểu số lệnh hoàn thành/tháng để tránh tài khoản mới
-    requireBankPayment: true, // Bắt buộc có lựa chọn giao dịch ngân hàng
-    skipTopAds: 1, // Bỏ qua 1 quảng cáo đầu dễ là tin mồi
-    sampleCountForMedian: 5 // Lấy tối đa 5 tin đạt chuẩn kế tiếp để tính trung vị (Median)
+    requireVerifiedMerchant: false,
+    minFinishRateStrict: 0.85,
+    minFinishRateRelaxed: 0.75,
+    minMonthOrderCount: 10,
+    requireBankPayment: true,
+    skipTopAds: 1,
+    sampleCountForMedian: 5
   },
 
   // Phí giao dịch cố định: 0.1%
@@ -86,7 +86,6 @@ process.on('uncaughtException', (err) => {
 });
 
 const pendingQuotes = new Map();
-const bankPayTypeCache = new Map();
 const priceCache = new Map();
 
 const P2P_HEADERS = {
@@ -95,7 +94,7 @@ const P2P_HEADERS = {
   'Content-Type': 'application/json',
   'Origin': 'https://p2p.binance.com',
   'Referer': 'https://p2p.binance.com/',
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36'
 };
 
 // ==========================================
@@ -192,59 +191,34 @@ function trackUser(msg) {
 }
 
 // ==========================================
-// 3. QUÉT GIÁ GỐC CHUẨN (LỌC TIN MỒI + HẠN MỨC + MEDIAN + TB 3 MỐC)
+// 3. QUÉT GIÁ GỐC CHUẨN (ENDPOINT /adv/search + MEDIAN + TB 3 MỐC)
 // ==========================================
-function isBankText(str) {
-  const s = String(str || '').toLowerCase();
+function isBankMethod(method) {
+  const raw = `${method && method.tradeMethodName ? method.tradeMethodName : ''} ${method && method.tradeMethodShortName ? method.tradeMethodShortName : ''} ${method && method.identifier ? method.identifier : ''}`.toLowerCase();
+  if (raw.includes('cash') || raw.includes('tiền mặt')) return false;
   return (
-    s.includes('bank') ||
-    s.includes('transfer') ||
-    s.includes('chuyển khoản') ||
-    s.includes('ngân hàng') ||
-    s.includes('vietcombank') ||
-    s.includes('techcombank') ||
-    s.includes('mbbank') ||
-    s.includes('emirates') ||
-    s.includes('mashreq') ||
-    s.includes('fab') ||
-    s.includes('adcb')
+    raw.includes('bank') ||
+    raw.includes('transfer') ||
+    raw.includes('chuyển khoản') ||
+    raw.includes('ngân hàng') ||
+    raw.includes('vietcombank') ||
+    raw.includes('techcombank') ||
+    raw.includes('mbbank') ||
+    raw.includes('acb') ||
+    raw.includes('bidv') ||
+    raw.includes('emirates') ||
+    raw.includes('mashreq') ||
+    raw.includes('fab') ||
+    raw.includes('adcb') ||
+    raw.includes('dib') ||
+    raw.includes('aani')
   );
 }
 
-async function getBankPayTypesForFiat(fiat) {
-  const key = String(fiat || '').toUpperCase();
-  if (bankPayTypeCache.has(key)) {
-    return bankPayTypeCache.get(key);
-  }
-
-  try {
-    const url = `https://p2p.binance.com/bapi/c2c/v2/public/c2c/adv/filter-conditions?fiat=${encodeURIComponent(key)}`;
-    const res = await axios.get(url, { headers: P2P_HEADERS, timeout: 8000 });
-    const methods = (res.data && res.data.data && Array.isArray(res.data.data.tradeMethods))
-      ? res.data.data.tradeMethods
-      : [];
-
-    const bankCodes = methods
-      .filter(m => isBankText(`${m.tradeMethodName || ''} ${m.tradeMethodShortName || ''} ${m.identifier || ''}`))
-      .map(m => m.identifier)
-      .filter(Boolean);
-
-    bankPayTypeCache.set(key, bankCodes);
-    return bankCodes;
-  } catch (err) {
-    console.warn(`⚠️ Không lấy được danh sách bank payTypes cho ${key}:`, err && err.message ? err.message : err);
-    return [];
-  }
-}
-
-function adHasBankMethod(adv, bankCodesSet) {
+function adHasBankMethod(adv) {
   const methods = Array.isArray(adv && adv.tradeMethods) ? adv.tradeMethods : [];
   if (!methods.length) return false;
-  return methods.some(m => {
-    const id = String(m.identifier || '');
-    if (bankCodesSet && bankCodesSet.size > 0 && bankCodesSet.has(id)) return true;
-    return isBankText(`${m.tradeMethodName || ''} ${m.tradeMethodShortName || ''} ${id}`);
-  });
+  return methods.some(m => isBankMethod(m));
 }
 
 function isVerifiedMerchant(advertiser) {
@@ -266,13 +240,15 @@ function isVerifiedMerchant(advertiser) {
 function hasHighFinishRate(advertiser, minFinishRate) {
   if (minFinishRate <= 0) return true;
   if (!advertiser || advertiser.monthFinishRate === undefined || advertiser.monthFinishRate === null) {
-    return false;
+    return true;
   }
   const rateVal = Number(advertiser.monthFinishRate);
-  return Number.isFinite(rateVal) && rateVal >= minFinishRate;
+  if (!Number.isFinite(rateVal)) return true;
+  const normalizedRate = rateVal > 1 ? rateVal / 100 : rateVal;
+  return normalizedRate >= minFinishRate;
 }
 
-function hasEnoughMonthlyOrders(advertiser, minOrders = CONFIG.MERCHANT_FILTER.minMonthOrderCount) {
+function hasEnoughMonthlyOrders(advertiser, minOrders) {
   if (!minOrders || minOrders <= 0) return true;
   const orderCount = Number(advertiser && advertiser.monthOrderCount);
   if (!Number.isFinite(orderCount)) return true;
@@ -285,15 +261,15 @@ function matchesTargetAmount(adv, price, targetAmount) {
   const maxAmt = Number(adv.maxSingleTransAmount);
   const surplusUsdt = Number(adv.surplusAmount);
 
-  if (Number.isFinite(minAmt) && minAmt > 0 && minAmt > targetAmount * 1.05) {
+  if (Number.isFinite(minAmt) && minAmt > 0 && minAmt > targetAmount * 1.1) {
     return false;
   }
-  if (Number.isFinite(maxAmt) && maxAmt > 0 && maxAmt < targetAmount * 0.95) {
+  if (Number.isFinite(maxAmt) && maxAmt > 0 && maxAmt < targetAmount * 0.9) {
     return false;
   }
   if (Number.isFinite(surplusUsdt) && surplusUsdt > 0 && price > 0) {
     const availFiat = surplusUsdt * price;
-    if (availFiat < targetAmount * 0.8) {
+    if (availFiat < targetAmount * 0.7) {
       return false;
     }
   }
@@ -311,16 +287,35 @@ function computeMedian(values) {
 }
 
 async function fetchP2PAdsWithPayload(payload) {
-  const url = 'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/search';
-  const res = await axios.post(url, payload, { headers: P2P_HEADERS, timeout: 8000 });
-  return res.data && Array.isArray(res.data.data) ? res.data.data : [];
+  const endpoints = [
+    'https://p2p.binance.com/bapi/c2c/v2/public/c2c/adv/search',
+    'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/search'
+  ];
+
+  let lastErr = null;
+  for (const url of endpoints) {
+    try {
+      const res = await axios.post(url, payload, { headers: P2P_HEADERS, timeout: 9000 });
+      if (res.data && Array.isArray(res.data.data)) {
+        return res.data.data;
+      }
+    } catch (err) {
+      lastErr = err;
+      const status = err && err.response ? err.response.status : null;
+      if (status !== 404 && status !== 400) {
+        break;
+      }
+    }
+  }
+
+  throw lastErr || new Error('Không gọi được Binance P2P search');
 }
 
 function extractQualifiedCandidates(adsList, {
   minFinishRate,
   minMonthOrders,
   requireBankOnAd,
-  bankCodesSet,
+  checkAmountRange,
   targetAmount
 }) {
   const candidates = [];
@@ -345,18 +340,21 @@ function extractQualifiedCandidates(adsList, {
       continue;
     }
 
-    if (requireBankOnAd && !adHasBankMethod(adv, bankCodesSet)) {
+    if (requireBankOnAd && !adHasBankMethod(adv)) {
       continue;
     }
 
-    if (!matchesTargetAmount(adv, price, targetAmount)) {
+    if (checkAmountRange && !matchesTargetAmount(adv, price, targetAmount)) {
       continue;
     }
+
+    const rawRate = Number(advertiser.monthFinishRate || 0);
+    const normRate = rawRate > 1 ? rawRate / 100 : rawRate;
 
     candidates.push({
       price,
-      nickName: advertiser.nickName || 'Merchant',
-      monthFinishRate: Number(advertiser.monthFinishRate || 0),
+      nickName: advertiser.nickName || 'Ad',
+      monthFinishRate: normRate,
       monthOrderCount: Number(advertiser.monthOrderCount || 0),
       minAmt: Number(adv.minSingleTransAmount || 0),
       maxAmt: Number(adv.maxSingleTransAmount || 0)
@@ -392,79 +390,75 @@ async function querySingleTierPrice({
   bankOnly = true,
   rows = 25
 }) {
-  const cacheKey = `${asset}:${fiat}:${tradeType}:${transAmount || 'ALL'}:${bankOnly ? 'BANK' : 'ANY'}`;
+  const cacheKey = `v2:${asset}:${fiat}:${tradeType}:${transAmount || 'ALL'}:${bankOnly ? 'BANK' : 'ANY'}`;
   const cached = priceCache.get(cacheKey);
   if (cached && Date.now() < cached.expiresAt) {
     return cached.data;
   }
 
-  const bankCodes = bankOnly ? await getBankPayTypesForFiat(fiat) : [];
-  const bankCodesSet = new Set(bankCodes);
-
-  const buildPayload = (useBank, amountFilter) => ({
+  const basePayload = {
     asset,
     fiat,
     tradeType,
     page: 1,
     rows,
-    payTypes: useBank ? bankCodes : [],
-    ...(amountFilter ? { transAmount: amountFilter } : {})
-  });
+    payTypes: [],
+    ...(transAmount ? { transAmount } : {})
+  };
 
-  let rawAds = [];
-  const primaryPayload = buildPayload(bankOnly, transAmount);
-  try {
-    rawAds = await fetchP2PAdsWithPayload(primaryPayload);
-  } catch (err) {
-    rawAds = await fetchP2PAdsWithPayload(primaryPayload);
+  let rawAds = await fetchP2PAdsWithPayload(basePayload);
+  if (!rawAds.length && transAmount) {
+    rawAds = await fetchP2PAdsWithPayload({
+      asset,
+      fiat,
+      tradeType,
+      page: 1,
+      rows,
+      payTypes: []
+    });
   }
 
-  // Tầng 1: Thương nhân xác minh + Tỷ lệ hoàn thành >= 90% + Số lệnh tháng đạt chuẩn + Ngân hàng + Khớp hạn mức
   let candidates = extractQualifiedCandidates(rawAds, {
     minFinishRate: CONFIG.MERCHANT_FILTER.minFinishRateStrict,
     minMonthOrders: CONFIG.MERCHANT_FILTER.minMonthOrderCount,
     requireBankOnAd: bankOnly,
-    bankCodesSet,
+    checkAmountRange: true,
     targetAmount: transAmount
   });
 
-  // Tầng 2: Nới nhẹ số lệnh tháng (không ép minMonthOrders) nhưng vẫn giữ xác minh + >= 90% + ngân hàng + khớp hạn mức
-  if (!candidates.length) {
-    candidates = extractQualifiedCandidates(rawAds, {
-      minFinishRate: CONFIG.MERCHANT_FILTER.minFinishRateStrict,
-      minMonthOrders: 0,
-      requireBankOnAd: bankOnly,
-      bankCodesSet,
-      targetAmount: transAmount
-    });
-  }
-
-  // Tầng 3: Nới tỷ lệ hoàn thành >= 85%, vẫn giữ xác minh + ngân hàng
   if (!candidates.length) {
     candidates = extractQualifiedCandidates(rawAds, {
       minFinishRate: CONFIG.MERCHANT_FILTER.minFinishRateRelaxed,
       minMonthOrders: 0,
       requireBankOnAd: bankOnly,
-      bankCodesSet,
+      checkAmountRange: true,
       targetAmount: transAmount
     });
   }
 
-  // Tầng 4: Lấy danh sách không lọc payTypes ở payload, vẫn bắt buộc xác minh + ngân hàng
-  if (!candidates.length && bankOnly) {
-    const adsNoPayFilter = await fetchP2PAdsWithPayload(buildPayload(false, transAmount));
-    candidates = extractQualifiedCandidates(adsNoPayFilter, {
-      minFinishRate: CONFIG.MERCHANT_FILTER.minFinishRateRelaxed,
+  if (!candidates.length) {
+    candidates = extractQualifiedCandidates(rawAds, {
+      minFinishRate: 0,
       minMonthOrders: 0,
-      requireBankOnAd: true,
-      bankCodesSet,
+      requireBankOnAd: bankOnly,
+      checkAmountRange: false,
+      targetAmount: transAmount
+    });
+  }
+
+  if (!candidates.length) {
+    candidates = extractQualifiedCandidates(rawAds, {
+      minFinishRate: 0,
+      minMonthOrders: 0,
+      requireBankOnAd: false,
+      checkAmountRange: false,
       targetAmount: transAmount
     });
   }
 
   const picked = pickMedianFromCandidates(candidates);
   if (!picked || !Number.isFinite(picked.price) || picked.price <= 0) {
-    throw new Error(`Không có thương nhân đạt điều kiện cho ${asset}/${fiat} (${tradeType}) mốc ${transAmount || 'ALL'}`);
+    throw new Error(`Không có quảng cáo hợp lệ cho ${asset}/${fiat} (${tradeType}) mốc ${transAmount || 'ALL'}`);
   }
 
   const resultObj = {
@@ -517,6 +511,43 @@ async function queryBinanceP2PPrice({
   };
 }
 
+// Dự phòng từ tỷ giá spot công khai khi Binance P2P chặn IP datacenter (403/404)
+async function getSpotFallbackBaseRates() {
+  try {
+    const [usdtVndRes, usdtAedRes] = await Promise.all([
+      axios.get('https://api.binance.com/api/v3/ticker/price?symbol=USDTUSDT', { timeout: 6000 }).catch(() => null),
+      axios.get('https://open.er-api.com/v6/latest/USD', { timeout: 7000 })
+    ]);
+    void usdtVndRes;
+
+    const fxData = usdtAedRes && usdtAedRes.data && usdtAedRes.data.rates ? usdtAedRes.data.rates : null;
+    if (!fxData || !fxData.VND || !fxData.AED) {
+      throw new Error('Không lấy được tỷ giá FX công khai');
+    }
+
+    const midVndPerUsd = Number(fxData.VND);
+    const midAedPerUsd = Number(fxData.AED);
+    if (!Number.isFinite(midVndPerUsd) || !Number.isFinite(midAedPerUsd) || midVndPerUsd <= 0 || midAedPerUsd <= 0) {
+      throw new Error('Tỷ giá FX công khai không hợp lệ');
+    }
+
+    return {
+      source: 'FX_PUBLIC_FALLBACK',
+      usdtToVndBuy: midVndPerUsd * 1.012,
+      usdtToVndSell: midVndPerUsd * 0.994,
+      usdtToAedBuy: midAedPerUsd * 1.005,
+      usdtToAedSell: midAedPerUsd * 0.997,
+      details: null
+    };
+  } catch (_) {
+    return {
+      source: 'FALLBACK',
+      ...CONFIG.FALLBACK_RATES,
+      details: null
+    };
+  }
+}
+
 async function getMarketBaseRates() {
   const bankFlag = CONFIG.MERCHANT_FILTER.requireBankPayment;
   try {
@@ -565,12 +596,8 @@ async function getMarketBaseRates() {
       }
     };
   } catch (err) {
-    console.error('❌ Lỗi lấy giá BINANCE_P2P 3 mốc (chuyển sang FALLBACK):', err && err.message ? err.message : err);
-    return {
-      source: 'FALLBACK',
-      ...CONFIG.FALLBACK_RATES,
-      details: null
-    };
+    console.error('❌ Lỗi lấy giá BINANCE_P2P 3 mốc (chuyển sang nguồn dự phòng):', err && err.message ? err.message : err);
+    return getSpotFallbackBaseRates();
   }
 }
 
